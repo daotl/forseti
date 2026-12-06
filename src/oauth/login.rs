@@ -414,7 +414,8 @@ pub(crate) async fn oauth_login(
     let skip_username = skipped_username_now
         || crate::cookies::read_cookie(&headers_for_reauth, USERNAME_SKIPPED_COOKIE).as_deref()
             == Some(subject.as_str());
-    if !skip_username
+    if state.cfg.oauth.preferred_username_source == crate::config::PreferredUsernameSource::Forseti
+        && !skip_username
         && wants_profile(Some(&gate_scope))
         && session.is_new_account(chrono::Utc::now())
         && crate::profiles::fetch(&state.db, &subject)
