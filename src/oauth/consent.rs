@@ -1703,7 +1703,7 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     }
 
     let all_claims = build_id_token_claims(
-        state.cfg.oauth.preferred_username_source,
+        &state.cfg.oauth,
         identity.as_ref(),
         &read_scope,
         &memberships,
@@ -1859,7 +1859,7 @@ fn build_access_token_claims(
 }
 
 /// The claims each scope releases, for the ID token and `/userinfo` alike.
-/// A claim missing here never leaves the server.
+/// Configurable profile claims also require the `profile` scope.
 pub(crate) const SCOPE_CLAIMS: &[(&str, &[&str])] = &[
     ("email", &["email", "email_verified"]),
     (
@@ -1892,7 +1892,10 @@ pub(crate) fn claims_for_scope<'a>(
         .filter(|(s, _)| scope.contains(s))
         .flat_map(|(_, keys)| keys.iter().copied())
         .collect();
-    claims.retain(|k, _| released.contains(k.as_str()));
+    claims.retain(|k, _| {
+        released.contains(k.as_str())
+            || (scope.contains("profile") && crate::config::is_profile_claim(k))
+    });
     claims
 }
 
@@ -1915,7 +1918,7 @@ fn released_claims(
 /// membership list; `groups` adds the active-org team slugs.
 #[allow(clippy::too_many_arguments)]
 fn build_id_token_claims(
-    username_source: crate::config::PreferredUsernameSource,
+    oauth: &crate::config::OAuthConfig,
     identity: Option<&Identity>,
     grant_scope: &[String],
     memberships: &[crate::orgs::Membership],
@@ -2056,17 +2059,11 @@ fn build_id_token_claims(
                 }
             }
         }
-        let username = match username_source {
-            crate::config::PreferredUsernameSource::Forseti => profile
+        if oauth.shares_portal_username()
+            && let Some(username) = profile
                 .and_then(|p| p.username.as_deref())
-                .filter(|s| !s.is_empty()),
-            #[cfg(feature = "identity-ory")]
-            crate::config::PreferredUsernameSource::KratosUsername => traits
-                .and_then(|t| t.get("username"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty()),
-        };
-        if let Some(username) = username {
+                .filter(|s| !s.is_empty())
+        {
             claims.insert("preferred_username".into(), username.into());
         }
         if let Some(p) = profile {
@@ -2102,6 +2099,22 @@ fn build_id_token_claims(
             .map(|l| l.to_string())
             .unwrap_or_else(|| consent_locale.to_string());
         claims.insert("locale".to_string(), serde_json::Value::String(locale_val));
+
+        // The legacy username selector is shorthand; an explicit map entry wins.
+        let legacy = (!oauth.shares_portal_username()
+            && !oauth.profile_claims.contains_key("preferred_username"))
+        .then_some(("preferred_username", "traits.username"));
+        for (claim, path) in oauth
+            .profile_claims
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain(legacy)
+        {
+            claims.remove(claim);
+            if let Some(value) = mapped_profile_claim(claim, path, traits) {
+                claims.insert(claim.to_owned(), value);
+            }
+        }
     }
 
     if scopes.contains("extended_profile")
@@ -2130,6 +2143,28 @@ fn build_id_token_claims(
     }
 
     released_claims(claims, scopes)
+}
+
+/// Resolve one explicitly mapped attribute. Traverse object keys only; never copy a whole trait object.
+fn mapped_profile_claim(
+    claim: &str,
+    path: &str,
+    traits: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let value = path
+        .strip_prefix("traits.")?
+        .split('.')
+        .try_fold(traits?, |node, key| node.as_object()?.get(key))?;
+    match claim {
+        "updated_at" => value.as_i64().map(Into::into),
+        "picture" | "website" | "profile" => {
+            crate::web::safe_external_uri(value.as_str()?, false).map(Into::into)
+        }
+        _ => value
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(Into::into),
+    }
 }
 
 #[cfg(test)]
@@ -3340,7 +3375,7 @@ mod tests {
     #[test]
     fn groups_claim_absent_without_scope() {
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             None,
             &["openid".to_string()],
             &[],
@@ -3357,7 +3392,7 @@ mod tests {
     #[test]
     fn groups_claim_empty_array_when_granted_no_teams() {
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             None,
             &["openid".to_string(), "groups".to_string()],
             &[],
@@ -3376,7 +3411,7 @@ mod tests {
     fn groups_claim_emits_slugs_and_truncation_flag() {
         let slugs = vec!["platform".to_string(), "sre".to_string()];
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             None,
             &["groups".to_string()],
             &[],
@@ -3476,7 +3511,7 @@ mod tests {
         let active = resolve_claim_active_org(None, &[], None);
         assert!(active.is_none());
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             None,
             &["openid".to_string(), "org".to_string(), "orgs".to_string()],
             &[],
@@ -3495,7 +3530,7 @@ mod tests {
     fn orgs_truncated_absent_when_under_cap() {
         let memberships = sample_memberships(3);
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             None,
             &["orgs".into()],
             &memberships,
@@ -3513,7 +3548,7 @@ mod tests {
     #[test]
     fn orgs_truncated_true_when_over_cap() {
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             None,
             &["orgs".into()],
             &[],
@@ -3552,7 +3587,10 @@ mod tests {
                 ..bare_identity()
             };
             build_id_token_claims(
-                source,
+                &crate::config::OAuthConfig {
+                    preferred_username_source: source,
+                    ..Default::default()
+                },
                 Some(&identity),
                 &[scope.into()],
                 &[],
@@ -3609,6 +3647,64 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "identity-ory")]
+    #[test]
+    fn profile_claim_map_uses_only_granted_authoritative_fields() {
+        let oauth = crate::config::OAuthConfig {
+            preferred_username_source: crate::config::PreferredUsernameSource::KratosUsername,
+            profile_claims: [
+                ("preferred_username", "traits.alias"),
+                ("family_name", "traits.missing"),
+                ("given_name", "traits.display.first"),
+                ("picture", "traits.avatar"),
+                ("website", "traits.home"),
+                ("updated_at", "traits.stamp"),
+                ("x_team_label", "traits.team"),
+                ("x_object", "traits.display"),
+                ("x_blank", "traits.blank"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            ..Default::default()
+        };
+        let identity = Identity {
+            traits: Some(
+                serde_json::json!({"name":{"first":"Built","last":"In"},"username":"legacy", "alias":"map", "display":{"first":"Mapped"}, "team":"Support", "stamp":123,"avatar":"http://localhost/image","home":"https://www.example.com/","blank":"  "}),
+            ),
+            ..bare_identity()
+        };
+        let claims = |scope: &str| {
+            build_id_token_claims(
+                &oauth,
+                Some(&identity),
+                &[scope.into()],
+                &[],
+                None,
+                None,
+                &[],
+                false,
+                false,
+                &en(),
+            )
+        };
+        let v = claims("profile");
+        assert_eq!(v["preferred_username"], "map");
+        assert_eq!(v["given_name"], "Mapped");
+        assert_eq!(v["name"], "Built In");
+        assert_eq!(v["x_team_label"], "Support");
+        assert_eq!(v["updated_at"], 123);
+        assert_eq!(v["website"], "https://www.example.com/");
+        for missing in ["family_name", "picture", "x_object", "x_blank", "email"] {
+            assert!(v.get(missing).is_none(), "{missing}");
+        }
+        assert_eq!(claims("openid"), serde_json::json!({}));
+        assert!(
+            super::mapped_profile_claim("updated_at", "traits.alias", identity.traits.as_ref())
+                .is_none()
+        );
+    }
+
     #[test]
     fn preferred_username_omitted_when_unset() {
         // Absent, not defaulted to the email: a synthesised email-shaped
@@ -3618,7 +3714,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&bare_identity()),
             &["openid".to_string(), "profile".to_string()],
             &[],
@@ -3641,7 +3737,7 @@ mod tests {
                 ..Default::default()
             };
             build_id_token_claims(
-                Default::default(),
+                &Default::default(),
                 Some(&bare_identity()),
                 &["openid".to_string(), "profile".to_string()],
                 &[],
@@ -3678,7 +3774,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&bare_identity()),
             &["openid".to_string(), "profile".to_string()],
             &[],
@@ -3702,7 +3798,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&bare_identity()),
             &["openid".to_string(), "email".to_string()],
             &[],
@@ -3811,7 +3907,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&identity),
             &["openid".to_string(), "email".to_string()],
             &[],
@@ -3837,7 +3933,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&identity),
             &["openid".to_string(), "profile".to_string()],
             &[],
@@ -3862,7 +3958,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&identity),
             &["openid".to_string(), "profile".to_string()],
             &[],
@@ -3887,7 +3983,7 @@ mod tests {
             ..Default::default()
         };
         let v = build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&identity),
             &["profile".to_string()],
             &[],
@@ -3943,7 +4039,7 @@ mod tests {
         let memberships = sample_memberships(2);
         let scope: Vec<String> = scope.iter().map(|s| (*s).to_string()).collect();
         build_id_token_claims(
-            Default::default(),
+            &Default::default(),
             Some(&identity),
             &scope,
             &memberships,

@@ -20,6 +20,7 @@ pub(crate) fn document(
     issuer: &str,
     idp_provider_ids: &[String],
     registration_enabled: bool,
+    extra_claims: &[String],
 ) -> Value {
     let scopes: Vec<&str> = BASE_SCOPES
         .iter()
@@ -41,7 +42,7 @@ pub(crate) fn document(
         "end_session_endpoint": format!("{issuer}{LOGOUT_PATH}"),
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
         "scopes_supported": scopes,
-        "claims_supported": SUPPORTED_CLAIMS,
+        "claims_supported": SUPPORTED_CLAIMS.iter().copied().chain(extra_claims.iter().map(String::as_str).filter(|c| !SUPPORTED_CLAIMS.contains(c))).collect::<Vec<_>>(),
         "claims_parameter_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "form_post"],
@@ -93,7 +94,7 @@ mod tests {
     #[test]
     fn golden_document() {
         assert_eq!(
-            document(ISSUER, &[], true),
+            document(ISSUER, &[], true, &[]),
             json!({
                 "issuer": "https://id.example.com",
                 "authorization_endpoint": "https://id.example.com/oauth2/authorize",
@@ -149,8 +150,16 @@ mod tests {
     }
 
     #[test]
+    fn advertises_extra_profile_claims_without_duplicates() {
+        let doc = document(ISSUER, &[], true, &["name".into(), "x_department".into()]);
+        let names = doc["claims_supported"].as_array().unwrap();
+        assert_eq!(names.iter().filter(|c| *c == "name").count(), 1);
+        assert!(names.contains(&json!("x_department")));
+    }
+
+    #[test]
     fn advertises_only_served_endpoints() {
-        let doc = document(ISSUER, &["github".to_string()], true);
+        let doc = document(ISSUER, &["github".to_string()], true, &[]);
         let doc = doc.as_object().unwrap();
         let served = [
             "authorization_endpoint",
@@ -191,7 +200,7 @@ mod tests {
 
     #[test]
     fn request_flags_are_true() {
-        let doc = document(ISSUER, &[], true);
+        let doc = document(ISSUER, &[], true, &[]);
         for flag in [
             "request_parameter_supported",
             "request_uri_parameter_supported",
@@ -207,7 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn id_token_algs_include_rs256() {
-        let doc = document(ISSUER, &[], true);
+        let doc = document(ISSUER, &[], true, &[]);
         let algs = &doc["id_token_signing_alg_values_supported"];
         // OIDC Discovery 1.0 section 3: "The algorithm RS256 MUST be included."
         assert_eq!(algs, &json!(["RS256", "ES256"]));
@@ -239,13 +248,13 @@ mod tests {
             docs.push(raw);
         }
         assert_eq!(docs[0], docs[1]);
-        assert_eq!(docs[0], document(ISSUER, &[], true));
+        assert_eq!(docs[0], document(ISSUER, &[], true, &[]));
     }
 
     #[test]
     fn lists_idp_hints_as_the_ory_build_does() {
         let ids = ["github".to_string(), "playground".to_string()];
-        let out = document(ISSUER, &ids, true);
+        let out = document(ISSUER, &ids, true, &[]);
         assert_eq!(
             out["idp_hints_supported"],
             json!([
@@ -255,21 +264,21 @@ mod tests {
         );
         let mut with = out.as_object().unwrap().clone();
         with.remove("idp_hints_supported");
-        assert_eq!(&with, document(ISSUER, &[], true).as_object().unwrap());
+        assert_eq!(&with, document(ISSUER, &[], true, &[]).as_object().unwrap());
     }
 
     #[test]
     fn prompt_values_follow_registration() {
         assert_eq!(
-            document(ISSUER, &[], true)["prompt_values_supported"],
+            document(ISSUER, &[], true, &[])["prompt_values_supported"],
             json!(["none", "login", "consent", "create"])
         );
-        let closed = document(ISSUER, &[], false);
+        let closed = document(ISSUER, &[], false, &[]);
         assert_eq!(
             closed["prompt_values_supported"],
             json!(["none", "login", "consent"])
         );
-        let mut open = document(ISSUER, &[], true);
+        let mut open = document(ISSUER, &[], true, &[]);
         open["prompt_values_supported"] = closed["prompt_values_supported"].clone();
         assert_eq!(open, closed);
     }
