@@ -14,6 +14,7 @@ use crate::oauth::claims_request::GrantedClaims;
 use crate::secrets::Secrets;
 
 use identity::{
+    AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity, AdminUpdateOutcome,
     BrowserSession, CourierStatus, FlowFetch, FlowHooks, FlowHooksOutcome, FlowInit, FlowKind,
     FlowOutcome, Identity, IdentityState, PasswordRemoved, RecoveryCode, SecondFactorsReset,
     SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
@@ -175,6 +176,15 @@ pub trait IdentityBackend: Send + Sync + 'static {
         first: &str,
         last: &str,
     ) -> Result<Option<Identity>>;
+    async fn admin_create_identity(
+        &self,
+        input: &AdminCreateIdentity,
+    ) -> std::result::Result<Identity, AdminIdentityError>;
+    async fn admin_update_identity(
+        &self,
+        id: &str,
+        input: &AdminUpdateIdentity,
+    ) -> std::result::Result<AdminUpdateOutcome, AdminIdentityError>;
     async fn admin_set_identity_language(&self, id: &str, lang: &str) -> Result<Identity>;
     async fn admin_update_identity_state(&self, id: &str, state: IdentityState)
     -> Result<Identity>;

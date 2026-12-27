@@ -484,6 +484,99 @@ impl Session {
     }
 }
 
+/// Input for creating an identity from the admin surface.
+#[derive(Clone)]
+pub struct AdminCreateIdentity {
+    pub schema_id: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub preferred_language: Option<String>,
+    /// Merged traits JSON object used by Kratos; Native uses the structured fields above.
+    pub traits: Value,
+    /// Optional plaintext initial password. Never logged or echoed.
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for AdminCreateIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminCreateIdentity")
+            .field("schema_id", &self.schema_id)
+            .field("email", &self.email)
+            .field("email_verified", &self.email_verified)
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("preferred_language", &self.preferred_language)
+            .field("traits", &self.traits)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+/// Input for updating an identity from the admin surface.
+#[derive(Clone)]
+pub struct AdminUpdateIdentity {
+    pub schema_id: Option<String>,
+    pub email: String,
+    pub email_verified: bool,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub preferred_language: Option<String>,
+    /// Merged traits JSON object used by Kratos; Native uses the structured fields above.
+    pub traits: Value,
+    /// Optional new plaintext password; `None` leaves the current password unchanged.
+    pub new_password: Option<String>,
+}
+
+impl std::fmt::Debug for AdminUpdateIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminUpdateIdentity")
+            .field("schema_id", &self.schema_id)
+            .field("email", &self.email)
+            .field("email_verified", &self.email_verified)
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field("preferred_language", &self.preferred_language)
+            .field("traits", &self.traits)
+            .field(
+                "new_password",
+                &self.new_password.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// Result of an admin identity update.
+#[derive(Clone, Debug)]
+pub struct AdminUpdateOutcome {
+    pub identity: Identity,
+    /// Whether browser sessions were revoked (relevant when `new_password` was set).
+    pub sessions_revoked: bool,
+}
+
+/// Typed failure for admin identity create/update calls.
+#[derive(Debug)]
+pub enum AdminIdentityError {
+    EmailTaken,
+    InvalidInput(String),
+    NotFound,
+    Backend(anyhow::Error),
+}
+
+impl std::fmt::Display for AdminIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdminIdentityError::EmailTaken => f.write_str("email address already in use"),
+            AdminIdentityError::InvalidInput(msg) => f.write_str(msg),
+            AdminIdentityError::NotFound => f.write_str("identity not found"),
+            AdminIdentityError::Backend(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for AdminIdentityError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
