@@ -163,12 +163,12 @@ Mail is a hard requirement, and it shapes the bootstrap. There is no admin seedi
 
 ### Closing self-registration
 
-`[identity].registration_enabled = false` closes self-registration. Turn it off after the first admin has registered: there is no other way to create a password or passkey account on the native build. With it off:
+`[identity].registration_enabled = false` closes self-registration. Turn it off after the first admin has registered (once an admin is set up, Tier-1 operators can still create and edit accounts from `/admin/identities/new` and `/admin/identities/{id}/edit`). With it off:
 
 - Starting or submitting a registration flow ends on the error page with Kratos's error `self_service_flow_disabled`, "Registration is not allowed because it was disabled.", for a signed-in browser too. A flow that was open when the switch went off can't finish: its password, passkey, provider button and email-needed submits get the same error.
 - A provider sign-in for an address without an account, or without an address, creates nothing and ends on the same error, and so does a sign-up code entered on a provider sign-up's verification page. An address on `[admin].allowed_emails`, or one held by an inactive or never-verified account, ends there too. Each writes a failed `auth.login_failed` row; the reason is `registration_disabled` where the address has no account.
 - Sign-in through a linked provider keeps working, and so does [signing in to link](#upstream-sign-in-providers) a provider whose verified address belongs to an active, verified account.
-- New accounts come only through SAML just-in-time sign-in, which the switch doesn't reach.
+- New accounts come only from Tier-1 operators at `/admin/identities/new` or SAML just-in-time sign-in, which the switch doesn't reach.
 - An invite doesn't open registration: it works for someone who already has an account.
 - The login page drops its "Create account" link. An org's public landing page, the join page and the invite page offer only sign-in; the landing page for an unknown or disabled org links plain `/login`. `/claim-email` redirects to `/login`.
 
