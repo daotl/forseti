@@ -17,6 +17,10 @@ fn not_found(id: &str) -> anyhow::Error {
     anyhow::anyhow!("identity {id} not found")
 }
 
+fn normalize_opt(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn validate_native_admin_fields(
     email: &str,
     first: Option<&str>,
@@ -24,8 +28,9 @@ fn validate_native_admin_fields(
     preferred_language: Option<&str>,
 ) -> std::result::Result<(), crate::backend::identity::AdminIdentityError> {
     use crate::backend::identity::AdminIdentityError;
-    store::ensure_mailable(email)
-        .map_err(|_| AdminIdentityError::InvalidInput("Enter a valid email address.".to_string()))?;
+    store::ensure_mailable(email).map_err(|_| {
+        AdminIdentityError::InvalidInput("Enter a valid email address.".to_string())
+    })?;
     let max = store::NAME_MAX_CHARS;
     if first.is_some_and(|s| s.chars().count() > max)
         || last.is_some_and(|s| s.chars().count() > max)
@@ -295,24 +300,25 @@ impl IdentityBackend for NativeBackend {
         input: &crate::backend::identity::AdminCreateIdentity,
     ) -> std::result::Result<Identity, crate::backend::identity::AdminIdentityError> {
         use crate::backend::identity::AdminIdentityError;
-        validate_native_admin_fields(
-            &input.email,
-            input.first_name.as_deref(),
-            input.last_name.as_deref(),
-            input.preferred_language.as_deref(),
-        )?;
+        let email = input.email.trim();
+        let first_name = normalize_opt(input.first_name.as_deref());
+        let last_name = normalize_opt(input.last_name.as_deref());
+        let preferred_language = normalize_opt(input.preferred_language.as_deref());
+        validate_native_admin_fields(email, first_name, last_name, preferred_language)?;
         let password_config = match input.password.as_deref() {
-            Some(pw) => Some(self.hash_admin_password(pw, &input.email).await?),
+            Some(pw) => Some(self.hash_admin_password(pw, email).await?),
             None => None,
         };
         let created = store::admin_create(
             &self.db,
-            &input.email,
-            input.first_name.as_deref(),
-            input.last_name.as_deref(),
-            input.preferred_language.as_deref(),
-            input.email_verified,
-            password_config.as_deref(),
+            store::AdminWrite {
+                email,
+                first_name,
+                last_name,
+                preferred_language,
+                verified: input.email_verified,
+                password_config: password_config.as_deref(),
+            },
         )
         .await
         .map_err(AdminIdentityError::Backend)?;
@@ -331,25 +337,26 @@ impl IdentityBackend for NativeBackend {
         crate::backend::identity::AdminIdentityError,
     > {
         use crate::backend::identity::{AdminIdentityError, AdminUpdateOutcome};
-        validate_native_admin_fields(
-            &input.email,
-            input.first_name.as_deref(),
-            input.last_name.as_deref(),
-            input.preferred_language.as_deref(),
-        )?;
+        let email = input.email.trim();
+        let first_name = normalize_opt(input.first_name.as_deref());
+        let last_name = normalize_opt(input.last_name.as_deref());
+        let preferred_language = normalize_opt(input.preferred_language.as_deref());
+        validate_native_admin_fields(email, first_name, last_name, preferred_language)?;
         let password_config = match input.new_password.as_deref() {
-            Some(pw) => Some(self.hash_admin_password(pw, &input.email).await?),
+            Some(pw) => Some(self.hash_admin_password(pw, email).await?),
             None => None,
         };
         let row = match store::admin_update(
             &self.db,
             id,
-            &input.email,
-            input.first_name.as_deref(),
-            input.last_name.as_deref(),
-            input.preferred_language.as_deref(),
-            input.email_verified,
-            password_config.as_deref(),
+            store::AdminWrite {
+                email,
+                first_name,
+                last_name,
+                preferred_language,
+                verified: input.email_verified,
+                password_config: password_config.as_deref(),
+            },
         )
         .await
         .map_err(AdminIdentityError::Backend)?
@@ -369,6 +376,7 @@ impl IdentityBackend for NativeBackend {
         Ok(AdminUpdateOutcome {
             identity,
             sessions_revoked: true,
+            verification_update_failed: false,
         })
     }
 
@@ -798,10 +806,7 @@ mod tests {
             .unwrap();
         assert_eq!(created.has_password, Some(false));
         assert!(created.verifiable_addresses.as_ref().unwrap()[0].verified);
-        assert_eq!(
-            created.traits.as_ref().unwrap()["preferred_language"],
-            "zh"
-        );
+        assert_eq!(created.traits.as_ref().unwrap()["preferred_language"], "zh");
 
         // Duplicate email (case-insensitive) -> EmailTaken.
         let dup = backend
@@ -853,7 +858,9 @@ mod tests {
 
     #[tokio::test]
     async fn admin_update_identity_edits_fields_toggles_verification_and_resets_password() {
-        use crate::backend::identity::{AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity};
+        use crate::backend::identity::{
+            AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity,
+        };
 
         let db = crate::db::test_pool().await;
         let mut cfg = crate::config::AppConfig::test_fixture();
@@ -907,6 +914,12 @@ mod tests {
             .await;
         assert!(matches!(collision, Err(AdminIdentityError::EmailTaken)));
 
+        // Seed a recovery code before changing the email and verify the email change deletes it.
+        let _old_email_code = backend
+            .admin_create_recovery_code(&created.id)
+            .await
+            .unwrap();
+
         // Flip verified false -> true, update email/name/lang without setting password.
         let out = backend
             .admin_update_identity(
@@ -934,8 +947,27 @@ mod tests {
             out.identity.traits.as_ref().unwrap()["preferred_language"],
             "de"
         );
+        let codes_after_rename: i64 = async {
+            let id = created.id.clone();
+            Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                use crate::schema::identity_codes;
+                use diesel::prelude::*;
+                identity_codes::table
+                    .filter(identity_codes::identity_id.eq(&id))
+                    .count()
+                    .get_result(c)
+            })?)
+        }
+        .await
+        .unwrap();
+        assert_eq!(
+            codes_after_rename, 0,
+            "changing email should retire pending codes"
+        );
 
-        // Establish a live session, then reset password and confirm session revocation + password set.
+        // Establish a live session and an active recovery code, record a password failure,
+        // then reset password and verify session revocation, failure-counter reset,
+        // sign-in code retirement, and notice queueing.
         let sess = backend
             .establish_browser_session(&created.id, "/", ORIGIN)
             .await
@@ -943,6 +975,30 @@ mod tests {
         let active_before = backend.active_session_ids(&created.id).await.unwrap();
         assert_eq!(active_before.len(), 1);
         assert!(!sess.set_cookies.is_empty());
+
+        let _recovery = backend
+            .admin_create_recovery_code(&created.id)
+            .await
+            .unwrap();
+        let now = crate::db::now_rfc3339();
+        async {
+            let id = created.id.clone();
+            let now = now.clone();
+            Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                use crate::schema::identity_auth_failures;
+                use diesel::prelude::*;
+                diesel::insert_into(identity_auth_failures::table)
+                    .values((
+                        identity_auth_failures::identity_id.eq(&id),
+                        identity_auth_failures::authenticator.eq("password"),
+                        identity_auth_failures::failures.eq(12),
+                        identity_auth_failures::updated_at.eq(&now),
+                    ))
+                    .execute(c)
+            })?)
+        }
+        .await
+        .unwrap();
 
         let reset = backend
             .admin_update_identity(
@@ -964,6 +1020,33 @@ mod tests {
         assert_eq!(reset.identity.has_password, Some(true));
         let active_after = backend.active_session_ids(&created.id).await.unwrap();
         assert!(active_after.is_empty());
+
+        let (fail_rows, remaining_codes, outbox_rows): (i64, i64, i64) = async {
+            let id = created.id.clone();
+            Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                use crate::schema::{identity_auth_failures, identity_codes, identity_mail_outbox};
+                use diesel::prelude::*;
+                let fails = identity_auth_failures::table
+                    .filter(identity_auth_failures::identity_id.eq(&id))
+                    .filter(identity_auth_failures::authenticator.eq("password"))
+                    .count()
+                    .get_result(c)?;
+                let codes = identity_codes::table
+                    .filter(identity_codes::identity_id.eq(&id))
+                    .count()
+                    .get_result(c)?;
+                let mail = identity_mail_outbox::table
+                    .filter(identity_mail_outbox::recipient.eq("renamed@example.test"))
+                    .count()
+                    .get_result(c)?;
+                Ok::<_, diesel::result::Error>((fails, codes, mail))
+            })?)
+        }
+        .await
+        .unwrap();
+        assert_eq!(fail_rows, 0, "password failure counter should be cleared");
+        assert_eq!(remaining_codes, 0, "recovery/login codes should be retired");
+        assert_eq!(outbox_rows, 1, "password-changed notice should be queued");
 
         // Missing identity -> NotFound.
         let missing = backend

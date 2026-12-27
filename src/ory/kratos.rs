@@ -764,20 +764,22 @@ async fn send_identity_write(
     }
 }
 
+fn password_credentials(password: Option<&str>) -> Option<wire::NewIdentityCredentials> {
+    password.map(|p| wire::NewIdentityCredentials {
+        password: wire::NewPasswordCredential {
+            config: wire::NewPasswordCredentialConfig {
+                password: p.to_string(),
+            },
+        },
+    })
+}
+
 /// Admin UI identity creation with optional password, explicit verification status,
 /// schema selection, and custom traits.
 pub async fn admin_create_identity(
     clients: &KratosClients,
     input: &AdminCreateIdentity,
 ) -> std::result::Result<Identity, AdminIdentityError> {
-    let credentials = input
-        .password
-        .clone()
-        .map(|password| wire::NewIdentityCredentials {
-            password: wire::NewPasswordCredential {
-                config: wire::NewPasswordCredentialConfig { password },
-            },
-        });
     let body = wire::CreateIdentityBody {
         schema_id: &input.schema_id,
         traits: input.traits.clone(),
@@ -791,7 +793,7 @@ pub async fn admin_create_identity(
             verified: input.email_verified,
             via: "email",
         }]),
-        credentials,
+        credentials: password_credentials(input.password.as_deref()),
     };
     let req = clients
         .kratos_admin
@@ -803,8 +805,9 @@ pub async fn admin_create_identity(
 }
 
 /// Admin UI identity update: round-trips metadata, state, and schema; updates traits and
-/// optional password (revoking sessions before and after); patches `verifiable_addresses`
-/// when the resulting email verification flag differs from the requested state.
+/// optional password (revoking sessions before and immediately after PUT); patches
+/// `verifiable_addresses` when the resulting email verification flag differs from the
+/// requested state.
 pub async fn admin_update_identity(
     clients: &KratosClients,
     id: &str,
@@ -832,64 +835,18 @@ pub async fn admin_update_identity(
         .schema_id
         .clone()
         .filter(|s| !s.is_empty())
-        .unwrap_or(current.schema_id);
-    let credentials = input
-        .new_password
-        .clone()
-        .map(|password| wire::NewIdentityCredentials {
-            password: wire::NewPasswordCredential {
-                config: wire::NewPasswordCredentialConfig { password },
-            },
-        });
-    let body = wire::UpdateIdentityBody {
-        external_id: current.external_id,
-        metadata_admin: current.metadata_admin,
-        metadata_public: current.metadata_public,
-        schema_id,
-        state,
-        traits: input.traits.clone(),
-        credentials,
-    };
+        .unwrap_or_else(|| current.schema_id.clone());
+    let mut body = update_body(current, state, input.traits.clone());
+    body.schema_id = schema_id;
+    body.credentials = password_credentials(input.new_password.as_deref());
     let req = clients
         .kratos_admin
         .request(Method::PUT, &identity_path(id))
         .json(&body);
     let mut updated = send_identity_write(req, "kratos admin update_identity").await?;
 
-    if let Some((idx, addr)) = updated
-        .verifiable_addresses
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .find(|(_, a)| a.via == wire::ViaEnum::Email && a.value.eq_ignore_ascii_case(&input.email))
-        && addr.verified != input.email_verified
-    {
-        let status = if input.email_verified {
-            "completed"
-        } else {
-            "pending"
-        };
-        let patch = vec![
-            wire::JsonPatchOp {
-                op: "replace",
-                path: format!("/verifiable_addresses/{idx}/verified"),
-                value: Some(serde_json::Value::Bool(input.email_verified)),
-            },
-            wire::JsonPatchOp {
-                op: "replace",
-                path: format!("/verifiable_addresses/{idx}/status"),
-                value: Some(serde_json::Value::String(status.to_string())),
-            },
-        ];
-        let patch_req = clients
-            .kratos_admin
-            .request(Method::PATCH, &identity_path(id))
-            .json(&patch);
-        updated = send_identity_write(patch_req, "kratos admin patch_identity (verification)")
-            .await?;
-    }
-
+    // Revoke sessions immediately after PUT when a password was set so a later
+    // verification PATCH failure cannot skip post-write session revocation.
     let sessions_revoked = if setting_password {
         match admin_revoke_identity_sessions(clients, id).await {
             Ok(()) => true,
@@ -906,9 +863,66 @@ pub async fn admin_update_identity(
         true
     };
 
+    let target_email = input.email.to_lowercase();
+    let matching_addr = updated
+        .verifiable_addresses
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.via == wire::ViaEnum::Email && a.value.to_lowercase() == target_email);
+
+    let mut verification_update_failed = false;
+    match matching_addr {
+        Some((idx, addr)) if addr.verified != input.email_verified => {
+            let status = if input.email_verified {
+                "completed"
+            } else {
+                "pending"
+            };
+            let patch = vec![
+                wire::JsonPatchOp {
+                    op: "replace",
+                    path: format!("/verifiable_addresses/{idx}/verified"),
+                    value: Some(serde_json::Value::Bool(input.email_verified)),
+                },
+                wire::JsonPatchOp {
+                    op: "replace",
+                    path: format!("/verifiable_addresses/{idx}/status"),
+                    value: Some(serde_json::Value::String(status.to_string())),
+                },
+            ];
+            let patch_req = clients
+                .kratos_admin
+                .request(Method::PATCH, &identity_path(id))
+                .json(&patch);
+            match send_identity_write(patch_req, "kratos admin patch_identity (verification)").await
+            {
+                Ok(patched) => updated = patched,
+                Err(e) if setting_password => {
+                    tracing::error!(
+                        error = ?e,
+                        id,
+                        "password updated, but verification status patch failed"
+                    );
+                    verification_update_failed = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        None if input.email_verified => {
+            tracing::warn!(
+                id,
+                "kratos admin update_identity: no matching verifiable email address on identity to mark verified"
+            );
+        }
+        _ => {}
+    }
+
     Ok(AdminUpdateOutcome {
         identity: updated.into(),
         sessions_revoked,
+        verification_update_failed,
     })
 }
 

@@ -118,7 +118,7 @@ struct IdentityFormTemplate {
     extra_traits_json: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct IdentityFormPayload {
     #[serde(default)]
     email: String,
@@ -146,17 +146,20 @@ fn trim_non_empty(s: &str) -> Option<String> {
 }
 
 fn identity_email_verified(identity: &Identity, email: &str) -> bool {
+    let target = email.to_lowercase();
     identity
         .verifiable_addresses
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .find(|a| a.via == "email" && a.value.eq_ignore_ascii_case(email))
+        .find(|a| a.via == "email" && a.value.to_lowercase() == target)
         .is_some_and(|a| a.verified)
 }
 
 /// Split an identity's traits JSON into structured form fields (`email`, `first_name`,
 /// `last_name`, `preferred_language`) plus pretty-printed remaining custom traits JSON.
+/// Values outside the structured controls (such as an unsupported `preferred_language` or
+/// non-string trait) stay in the extra JSON so saving never silently clears them.
 pub(crate) fn split_traits(
     traits: Option<&serde_json::Value>,
 ) -> (String, String, String, String, String) {
@@ -174,30 +177,31 @@ pub(crate) fn split_traits(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let first_name = map
+    let first_opt = map
         .get("name")
         .and_then(|n| n.get("first"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let last_name = map
+        .and_then(|v| v.as_str());
+    let last_opt = map
         .get("name")
         .and_then(|n| n.get("last"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let preferred_language = map
+        .and_then(|v| v.as_str());
+    let lang_opt = map
         .get("preferred_language")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+        .filter(|l| crate::locale::SUPPORTED.contains(l));
 
     let mut extra = map.clone();
     extra.remove("email");
-    extra.remove("preferred_language");
+    if lang_opt.is_some() {
+        extra.remove("preferred_language");
+    }
     if let Some(serde_json::Value::Object(name_obj)) = extra.get_mut("name") {
-        name_obj.remove("first");
-        name_obj.remove("last");
+        if first_opt.is_some() {
+            name_obj.remove("first");
+        }
+        if last_opt.is_some() {
+            name_obj.remove("last");
+        }
         if name_obj.is_empty() {
             extra.remove("name");
         }
@@ -207,7 +211,13 @@ pub(crate) fn split_traits(
     } else {
         serde_json::to_string_pretty(&serde_json::Value::Object(extra)).unwrap_or_default()
     };
-    (email, first_name, last_name, preferred_language, extra_json)
+    (
+        email,
+        first_opt.unwrap_or("").to_string(),
+        last_opt.unwrap_or("").to_string(),
+        lang_opt.unwrap_or("").to_string(),
+        extra_json,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -306,13 +316,10 @@ async fn available_schemas(state: &AppState) -> Vec<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_identity_form(
-    chrome: PageChrome,
+struct IdentityFormState {
     is_edit: bool,
     action_url: String,
     cancel_url: String,
-    error_message: String,
     email: String,
     email_verified: bool,
     first_name: String,
@@ -321,25 +328,86 @@ fn render_identity_form(
     schemas: Vec<String>,
     schema_id: String,
     extra_traits_json: String,
-) -> Response {
-    render(&IdentityFormTemplate {
-        chrome,
-        admin_active: AdminSection::Identities,
-        is_edit,
-        action_url,
-        cancel_url,
-        error_message,
-        email,
-        email_verified,
-        first_name,
-        last_name,
-        preferred_language,
-        languages: crate::locale::SUPPORTED,
-        show_kratos_fields: SHOW_KRATOS_FIELDS,
-        schemas,
-        schema_id,
-        extra_traits_json,
-    })
+}
+
+impl IdentityFormState {
+    fn from_payload(
+        form: &IdentityFormPayload,
+        is_edit: bool,
+        action_url: String,
+        cancel_url: String,
+        schemas: Vec<String>,
+        fallback_schema: String,
+    ) -> Self {
+        let schema_id = trim_non_empty(&form.schema_id).unwrap_or(fallback_schema);
+        Self {
+            is_edit,
+            action_url,
+            cancel_url,
+            email: form.email.trim().to_string(),
+            email_verified: form.email_verified.is_some(),
+            first_name: form.first_name.trim().to_string(),
+            last_name: form.last_name.trim().to_string(),
+            preferred_language: form.preferred_language.trim().to_string(),
+            schemas,
+            schema_id,
+            extra_traits_json: form.extra_traits_json.clone(),
+        }
+    }
+
+    fn render_with_error(&self, chrome: PageChrome, error_message: String) -> Response {
+        render(&IdentityFormTemplate {
+            chrome,
+            admin_active: AdminSection::Identities,
+            is_edit: self.is_edit,
+            action_url: self.action_url.clone(),
+            cancel_url: self.cancel_url.clone(),
+            error_message,
+            email: self.email.clone(),
+            email_verified: self.email_verified,
+            first_name: self.first_name.clone(),
+            last_name: self.last_name.clone(),
+            preferred_language: self.preferred_language.clone(),
+            languages: crate::locale::SUPPORTED,
+            show_kratos_fields: SHOW_KRATOS_FIELDS,
+            schemas: self.schemas.clone(),
+            schema_id: self.schema_id.clone(),
+            extra_traits_json: self.extra_traits_json.clone(),
+        })
+    }
+
+    fn build_traits(
+        &self,
+        locale: &crate::locale::LanguageIdentifier,
+    ) -> Result<serde_json::Value, String> {
+        if self.email.is_empty() {
+            return Err(crate::i18n::lookup(
+                locale,
+                "admin-identity-error-email-required",
+            ));
+        }
+        if !SHOW_KRATOS_FIELDS {
+            return Ok(serde_json::json!({ "email": self.email }));
+        }
+        let first_opt = trim_non_empty(&self.first_name);
+        let last_opt = trim_non_empty(&self.last_name);
+        let lang_opt = trim_non_empty(&self.preferred_language);
+        merge_traits(
+            &self.email,
+            first_opt.as_deref(),
+            last_opt.as_deref(),
+            lang_opt.as_deref(),
+            &self.extra_traits_json,
+        )
+        .map_err(|err| match err {
+            TraitsMergeError::MalformedJson => {
+                crate::i18n::lookup(locale, "admin-identity-error-extra-traits-json")
+            }
+            TraitsMergeError::Conflict => {
+                crate::i18n::lookup(locale, "admin-identity-error-extra-traits-conflict")
+            }
+        })
+    }
 }
 
 pub async fn new(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf) -> Response {
@@ -349,21 +417,20 @@ pub async fn new(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf)
         .first()
         .cloned()
         .unwrap_or_else(|| "default".to_string());
-    render_identity_form(
-        ctx.chrome(&csrf),
-        false,
-        "/admin/identities/new".to_string(),
-        "/admin/identities".to_string(),
-        String::new(),
-        String::new(),
-        true,
-        String::new(),
-        String::new(),
-        String::new(),
+    IdentityFormState {
+        is_edit: false,
+        action_url: "/admin/identities/new".to_string(),
+        cancel_url: "/admin/identities".to_string(),
+        email: String::new(),
+        email_verified: true,
+        first_name: String::new(),
+        last_name: String::new(),
+        preferred_language: String::new(),
         schemas,
         schema_id,
-        String::new(),
-    )
+        extra_traits_json: String::new(),
+    }
+    .render_with_error(ctx.chrome(&csrf), String::new())
 }
 
 pub async fn create(
@@ -375,79 +442,32 @@ pub async fn create(
 ) -> Response {
     let RequireAdmin { ctx } = admin;
     let schemas = available_schemas(&state).await;
-    let email = form.email.trim().to_string();
-    let email_verified = form.email_verified.is_some();
-    let first_name = form.first_name.trim().to_string();
-    let last_name = form.last_name.trim().to_string();
-    let preferred_language = form.preferred_language.trim().to_string();
-    let schema_id = trim_non_empty(&form.schema_id)
-        .or_else(|| schemas.first().cloned())
+    let fallback_schema = schemas
+        .first()
+        .cloned()
         .unwrap_or_else(|| "default".to_string());
-    let extra_traits_json = form.extra_traits_json.clone();
+    let view = IdentityFormState::from_payload(
+        &form,
+        false,
+        "/admin/identities/new".to_string(),
+        "/admin/identities".to_string(),
+        schemas,
+        fallback_schema,
+    );
     let password = (!form.password.is_empty()).then_some(form.password);
-
-    let re_render = |err: String| {
-        render_identity_form(
-            ctx.chrome(&csrf),
-            false,
-            "/admin/identities/new".to_string(),
-            "/admin/identities".to_string(),
-            err,
-            email.clone(),
-            email_verified,
-            first_name.clone(),
-            last_name.clone(),
-            preferred_language.clone(),
-            schemas.clone(),
-            schema_id.clone(),
-            extra_traits_json.clone(),
-        )
-    };
-
-    if email.is_empty() {
-        return re_render(crate::i18n::lookup(
-            &ctx.locale,
-            "admin-identity-error-email-required",
-        ));
-    }
-
-    let first_opt = trim_non_empty(&first_name);
-    let last_opt = trim_non_empty(&last_name);
-    let lang_opt = trim_non_empty(&preferred_language);
-    let traits = if SHOW_KRATOS_FIELDS {
-        match merge_traits(
-            &email,
-            first_opt.as_deref(),
-            last_opt.as_deref(),
-            lang_opt.as_deref(),
-            &extra_traits_json,
-        ) {
-            Ok(v) => v,
-            Err(TraitsMergeError::MalformedJson) => {
-                return re_render(crate::i18n::lookup(
-                    &ctx.locale,
-                    "admin-identity-error-extra-traits-json",
-                ));
-            }
-            Err(TraitsMergeError::Conflict) => {
-                return re_render(crate::i18n::lookup(
-                    &ctx.locale,
-                    "admin-identity-error-extra-traits-conflict",
-                ));
-            }
-        }
-    } else {
-        serde_json::json!({ "email": email })
+    let traits = match view.build_traits(&ctx.locale) {
+        Ok(v) => v,
+        Err(msg) => return view.render_with_error(ctx.chrome(&csrf), msg),
     };
 
     let has_initial_password = password.is_some();
     let input = AdminCreateIdentity {
-        schema_id: schema_id.clone(),
-        email: email.clone(),
-        email_verified,
-        first_name: first_opt,
-        last_name: last_opt,
-        preferred_language: lang_opt,
+        schema_id: view.schema_id.clone(),
+        email: view.email.clone(),
+        email_verified: view.email_verified,
+        first_name: trim_non_empty(&view.first_name),
+        last_name: trim_non_empty(&view.last_name),
+        preferred_language: trim_non_empty(&view.preferred_language),
         traits,
         password,
     };
@@ -459,7 +479,7 @@ pub async fn create(
                 ctx.audit_event(action::ADMIN_IDENTITY_CREATED, &actx)
                     .target(target_kind::IDENTITY, created.id.clone())
                     .metadata(crate::audit_metadata!(
-                        "email_verified" => email_verified,
+                        "email_verified" => view.email_verified,
                         "auth_method" => if has_initial_password { "password" } else { "none" },
                     )),
             )
@@ -470,14 +490,16 @@ pub async fn create(
                 &crate::i18n::lookup(&ctx.locale, "flash-identity-created"),
             )
         }
-        Err(AdminIdentityError::EmailTaken) => re_render(crate::i18n::lookup(
-            &ctx.locale,
-            "admin-identity-error-email-taken",
-        )),
-        Err(AdminIdentityError::InvalidInput(msg)) => re_render(msg),
+        Err(AdminIdentityError::EmailTaken) => view.render_with_error(
+            ctx.chrome(&csrf),
+            crate::i18n::lookup(&ctx.locale, "admin-identity-error-email-taken"),
+        ),
+        Err(AdminIdentityError::InvalidInput(msg)) => {
+            view.render_with_error(ctx.chrome(&csrf), msg)
+        }
         Err(e) => {
             tracing::error!(error = ?e, "admin: create_identity failed");
-            re_render(format!("Could not create identity: {e}"))
+            view.render_with_error(ctx.chrome(&csrf), format!("Could not create identity: {e}"))
         }
     }
 }
@@ -516,12 +538,10 @@ pub async fn edit(
         identity.schema_id.clone()
     };
     let encoded_id = crate::web::urlencode(&id);
-    render_identity_form(
-        ctx.chrome(&csrf),
-        true,
-        format!("/admin/identities/{encoded_id}/edit"),
-        format!("/admin/identities/{encoded_id}"),
-        String::new(),
+    IdentityFormState {
+        is_edit: true,
+        action_url: format!("/admin/identities/{encoded_id}/edit"),
+        cancel_url: format!("/admin/identities/{encoded_id}"),
         email,
         email_verified,
         first_name,
@@ -530,7 +550,8 @@ pub async fn edit(
         schemas,
         schema_id,
         extra_traits_json,
-    )
+    }
+    .render_with_error(ctx.chrome(&csrf), String::new())
 }
 
 pub async fn update(
@@ -553,7 +574,7 @@ pub async fn update(
             );
         }
     };
-    let (current_email, _, _, _, _) = split_traits(current.traits.as_ref());
+    let (current_email, cur_first, cur_last, cur_lang, _) = split_traits(current.traits.as_ref());
     let was_verified = identity_email_verified(&current, &current_email);
 
     let mut schemas = available_schemas(&state).await;
@@ -562,101 +583,51 @@ pub async fn update(
         schemas.push(current.schema_id.clone());
     }
     let encoded_id = crate::web::urlencode(&id);
-    let action_url = format!("/admin/identities/{encoded_id}/edit");
-    let cancel_url = format!("/admin/identities/{encoded_id}");
-
-    let email = form.email.trim().to_string();
-    let email_verified = form.email_verified.is_some();
-    let first_name = form.first_name.trim().to_string();
-    let last_name = form.last_name.trim().to_string();
-    let preferred_language = form.preferred_language.trim().to_string();
-    let schema_id = trim_non_empty(&form.schema_id).unwrap_or_else(|| current.schema_id.clone());
-    let extra_traits_json = form.extra_traits_json.clone();
+    let view = IdentityFormState::from_payload(
+        &form,
+        true,
+        format!("/admin/identities/{encoded_id}/edit"),
+        format!("/admin/identities/{encoded_id}"),
+        schemas,
+        current.schema_id.clone(),
+    );
     let new_password = (!form.password.is_empty()).then_some(form.password);
-
-    let re_render = |err: String| {
-        render_identity_form(
-            ctx.chrome(&csrf),
-            true,
-            action_url.clone(),
-            cancel_url.clone(),
-            err,
-            email.clone(),
-            email_verified,
-            first_name.clone(),
-            last_name.clone(),
-            preferred_language.clone(),
-            schemas.clone(),
-            schema_id.clone(),
-            extra_traits_json.clone(),
-        )
-    };
-
-    if email.is_empty() {
-        return re_render(crate::i18n::lookup(
-            &ctx.locale,
-            "admin-identity-error-email-required",
-        ));
-    }
-
-    let first_opt = trim_non_empty(&first_name);
-    let last_opt = trim_non_empty(&last_name);
-    let lang_opt = trim_non_empty(&preferred_language);
-    let traits = if SHOW_KRATOS_FIELDS {
-        match merge_traits(
-            &email,
-            first_opt.as_deref(),
-            last_opt.as_deref(),
-            lang_opt.as_deref(),
-            &extra_traits_json,
-        ) {
-            Ok(v) => v,
-            Err(TraitsMergeError::MalformedJson) => {
-                return re_render(crate::i18n::lookup(
-                    &ctx.locale,
-                    "admin-identity-error-extra-traits-json",
-                ));
-            }
-            Err(TraitsMergeError::Conflict) => {
-                return re_render(crate::i18n::lookup(
-                    &ctx.locale,
-                    "admin-identity-error-extra-traits-conflict",
-                ));
-            }
-        }
-    } else {
-        serde_json::json!({ "email": email })
+    let traits = match view.build_traits(&ctx.locale) {
+        Ok(v) => v,
+        Err(msg) => return view.render_with_error(ctx.chrome(&csrf), msg),
     };
 
     let setting_password = new_password.is_some();
-    let email_changed = !email.eq_ignore_ascii_case(&current_email);
-    let verification_changed = email_verified != was_verified;
+    let email_changed = view.email.to_lowercase() != current_email.to_lowercase();
     let traits_changed = if SHOW_KRATOS_FIELDS {
-        current.traits.as_ref() != Some(&traits) || current.schema_id != schema_id
+        current.traits.as_ref() != Some(&traits) || current.schema_id != view.schema_id
     } else {
-        let (_, cur_first, cur_last, cur_lang, _) = split_traits(current.traits.as_ref());
         email_changed
-            || cur_first != first_name
-            || cur_last != last_name
-            || cur_lang != preferred_language
+            || cur_first != view.first_name
+            || cur_last != view.last_name
+            || cur_lang != view.preferred_language
     };
 
     let input = AdminUpdateIdentity {
-        schema_id: SHOW_KRATOS_FIELDS.then_some(schema_id.clone()),
-        email: email.clone(),
-        email_verified,
-        first_name: first_opt,
-        last_name: last_opt,
-        preferred_language: lang_opt,
+        schema_id: SHOW_KRATOS_FIELDS.then_some(view.schema_id.clone()),
+        email: view.email.clone(),
+        email_verified: view.email_verified,
+        first_name: trim_non_empty(&view.first_name),
+        last_name: trim_non_empty(&view.last_name),
+        preferred_language: trim_non_empty(&view.preferred_language),
         traits,
         new_password,
     };
 
     match state.identity.admin_update_identity(&id, &input).await {
         Ok(AdminUpdateOutcome {
-            identity: _,
+            identity: updated_identity,
             sessions_revoked,
+            verification_update_failed,
         }) => {
+            let now_verified = identity_email_verified(&updated_identity, &view.email);
+            let verification_changed =
+                (now_verified != was_verified) || (email_changed && now_verified);
             let mut all_sessions_ended = true;
             if setting_password {
                 let ended = crate::oauth::op_sessions::end_op_sessions_for_subject(
@@ -691,7 +662,7 @@ pub async fn update(
                     &state.db,
                     ctx.audit_event(action::ADMIN_IDENTITY_VERIFICATION_CHANGED, &actx)
                         .target(target_kind::IDENTITY, id.clone())
-                        .metadata(crate::audit_metadata!("verified" => email_verified))
+                        .metadata(crate::audit_metadata!("verified" => now_verified))
                         .critical(),
                 )
                 .await;
@@ -705,7 +676,7 @@ pub async fn update(
                 )
                 .await;
             }
-            let flash_msg = if setting_password {
+            let mut flash_msg = if setting_password {
                 crate::oauth::op_sessions::flash_with_partial_end(
                     &ctx.locale,
                     crate::i18n::lookup(&ctx.locale, "flash-identity-updated-password"),
@@ -714,13 +685,18 @@ pub async fn update(
             } else {
                 crate::i18n::lookup(&ctx.locale, "flash-identity-updated")
             };
-            state.flash_redirect(&cancel_url, &flash_msg)
+            if verification_update_failed {
+                flash_msg.push_str(" Email verification status could not be updated.");
+            }
+            state.flash_redirect(&view.cancel_url, &flash_msg)
         }
-        Err(AdminIdentityError::EmailTaken) => re_render(crate::i18n::lookup(
-            &ctx.locale,
-            "admin-identity-error-email-taken",
-        )),
-        Err(AdminIdentityError::InvalidInput(msg)) => re_render(msg),
+        Err(AdminIdentityError::EmailTaken) => view.render_with_error(
+            ctx.chrome(&csrf),
+            crate::i18n::lookup(&ctx.locale, "admin-identity-error-email-taken"),
+        ),
+        Err(AdminIdentityError::InvalidInput(msg)) => {
+            view.render_with_error(ctx.chrome(&csrf), msg)
+        }
         Err(AdminIdentityError::NotFound) => render_admin_error(
             &state,
             &crate::i18n::lookup(&ctx.locale, "dialog-identity-unavailable-title"),
@@ -738,7 +714,7 @@ pub async fn update(
                 )
                 .await;
             }
-            re_render(format!("Could not update identity: {e}"))
+            view.render_with_error(ctx.chrome(&csrf), format!("Could not update identity: {e}"))
         }
     }
 }
@@ -2404,7 +2380,9 @@ mod tests {
                     if body.contains("dup@example.test") {
                         return (
                             StatusCode::CONFLICT,
-                            axum::Json(serde_json::json!({"error":{"code":409,"message":"Conflict"}})),
+                            axum::Json(
+                                serde_json::json!({"error":{"code":409,"message":"Conflict"}}),
+                            ),
                         )
                             .into_response();
                     }
@@ -2509,7 +2487,10 @@ mod tests {
         // GET /admin/identities/new shows schema selector and extra traits textarea on Kratos.
         let new_html = get(&state, "/admin/identities/new").await;
         assert!(new_html.contains("name=\"schema_id\""), "{new_html}");
-        assert!(new_html.contains("name=\"extra_traits_json\""), "{new_html}");
+        assert!(
+            new_html.contains("name=\"extra_traits_json\""),
+            "{new_html}"
+        );
         assert!(new_html.contains("staff"), "{new_html}");
 
         // Duplicate email preserves non-secret fields and never echoes submitted password.
@@ -2559,6 +2540,8 @@ mod tests {
         assert!(edit_html.contains("department"), "{edit_html}");
 
         // Edit POST flips verification + resets password -> revokes sessions & OAuth grants and audits cleanly.
+        #[cfg(feature = "oauth-ory")]
+        plant_op_session(&state).await;
         let reset_pw = "NewResetSecretPassword!99";
         let edit_resp = as_admin(
             &state,
@@ -2571,6 +2554,8 @@ mod tests {
         )
         .await;
         assert_eq!(edit_resp.status(), StatusCode::SEE_OTHER);
+        #[cfg(feature = "oauth-ory")]
+        assert_eq!(oauth_deletes(&log), every_oauth_delete());
         let ver_audits = audit_metadata(
             &state.db,
             crate::audit::action::ADMIN_IDENTITY_VERIFICATION_CHANGED,
@@ -2672,6 +2657,20 @@ mod traits_tests {
             ),
             Err(TraitsMergeError::Conflict)
         );
+
+        // Unsupported preferred_language stays in extra traits JSON so editing never drops it.
+        let custom_lang = serde_json::json!({
+            "email": "ja@example.com",
+            "preferred_language": "ja"
+        });
+        let (_, _, _, lang_select, extra_lang) = split_traits(Some(&custom_lang));
+        assert!(lang_select.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extra_lang).unwrap(),
+            serde_json::json!({"preferred_language": "ja"})
+        );
+        let round_tripped = merge_traits("ja@example.com", None, None, None, &extra_lang).unwrap();
+        assert_eq!(round_tripped["preferred_language"], "ja");
     }
 }
 
@@ -2776,7 +2775,11 @@ mod native_crud_tests {
             .to_string();
         let created_id = loc.strip_prefix("/admin/identities/").unwrap().to_string();
 
-        let created = state.identity.admin_get_identity_full(&created_id).await.unwrap();
+        let created = state
+            .identity
+            .admin_get_identity_full(&created_id)
+            .await
+            .unwrap();
         assert_eq!(created.has_password, Some(false));
         assert!(created.verifiable_addresses.as_ref().unwrap()[0].verified);
 
@@ -2797,7 +2800,10 @@ mod native_crud_tests {
             .admin_get_identity_full(&created_id)
             .await
             .unwrap();
-        assert_eq!(updated.traits.as_ref().unwrap()["email"], "grace@example.test");
+        assert_eq!(
+            updated.traits.as_ref().unwrap()["email"],
+            "grace@example.test"
+        );
         assert!(!updated.verifiable_addresses.as_ref().unwrap()[0].verified);
         assert_eq!(updated.has_password, Some(true));
     }
