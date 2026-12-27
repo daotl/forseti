@@ -2289,3 +2289,178 @@ fn the_full_identity_lists_its_password() {
     let identity = full_identity(decode::<wire::Identity>(IDENTITY_CREDENTIALS));
     assert!(identity.credentials.unwrap().contains_key("password"));
 }
+
+#[tokio::test]
+async fn admin_create_identity_handles_password_verification_and_errors() {
+    use crate::backend::identity::{AdminCreateIdentity, AdminIdentityError};
+
+    let stub = Stub::new(vec![
+        reply(201, IDENTITY),
+        reply(201, IDENTITY),
+        reply(409, ERROR_CONFLICT),
+        reply(
+            400,
+            r#"{"error":{"code":400,"message":"Bad Request","reason":"traits.username must be at least 3 chars"}}"#,
+        ),
+    ])
+    .await;
+    let c = &stub.clients;
+
+    let with_pw = AdminCreateIdentity {
+        schema_id: "default".into(),
+        email: "new@example.com".into(),
+        email_verified: true,
+        first_name: Some("Ada".into()),
+        last_name: Some("Lovelace".into()),
+        preferred_language: Some("en".into()),
+        traits: serde_json::json!({
+            "email": "new@example.com",
+            "name": {"first": "Ada", "last": "Lovelace"},
+            "preferred_language": "en",
+            "username": "ada"
+        }),
+        password: Some("SuperSecretPassword!99".into()),
+    };
+    assert!(!format!("{with_pw:?}").contains("SuperSecretPassword!99"));
+    assert_eq!(admin_create_identity(c, &with_pw).await.unwrap().id, FULL_ID);
+
+    let without_pw = AdminCreateIdentity {
+        schema_id: "custom".into(),
+        email: "nopw@example.com".into(),
+        email_verified: false,
+        first_name: None,
+        last_name: None,
+        preferred_language: None,
+        traits: serde_json::json!({"email": "nopw@example.com"}),
+        password: None,
+    };
+    admin_create_identity(c, &without_pw).await.unwrap();
+
+    assert!(matches!(
+        admin_create_identity(c, &without_pw).await,
+        Err(AdminIdentityError::EmailTaken)
+    ));
+    match admin_create_identity(c, &without_pw).await {
+        Err(AdminIdentityError::InvalidInput(msg)) => {
+            assert_eq!(msg, "traits.username must be at least 3 chars");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    let seen = stub.seen();
+    seen[0].assert("POST", "/adm/admin/identities", None);
+    seen[0].assert_json(
+        r#"{"schema_id":"default","traits":{"email":"new@example.com","name":{"first":"Ada","last":"Lovelace"},"preferred_language":"en","username":"ada"},"verifiable_addresses":[{"status":"completed","value":"new@example.com","verified":true,"via":"email"}],"credentials":{"password":{"config":{"password":"SuperSecretPassword!99"}}}}"#,
+    );
+    seen[1].assert("POST", "/adm/admin/identities", None);
+    seen[1].assert_json(
+        r#"{"schema_id":"custom","traits":{"email":"nopw@example.com"},"verifiable_addresses":[{"status":"pending","value":"nopw@example.com","verified":false,"via":"email"}]}"#,
+    );
+}
+
+#[tokio::test]
+async fn admin_update_identity_round_trips_metadata_patches_verification_and_revokes_sessions() {
+    use crate::backend::identity::{AdminIdentityError, AdminUpdateIdentity};
+
+    let current = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "external_id": "ext-7",
+        "metadata_admin": {"forgejo_aud": "u:1"},
+        "metadata_public": {"tier": "pro"},
+        "traits": {"email": "a@example.com", "username": "alice"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": false, "via": "email", "status": "pending"}]
+    }"#;
+    let after_put_unverified = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "external_id": "ext-7",
+        "metadata_admin": {"forgejo_aud": "u:1"},
+        "metadata_public": {"tier": "pro"},
+        "traits": {"email": "a@example.com", "name": {"first": "Ada"}, "username": "alice", "department": "sec"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": false, "via": "email", "status": "pending"}]
+    }"#;
+    let after_patch_verified = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "external_id": "ext-7",
+        "metadata_admin": {"forgejo_aud": "u:1"},
+        "metadata_public": {"tier": "pro"},
+        "traits": {"email": "a@example.com", "name": {"first": "Ada"}, "username": "alice", "department": "sec"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": true, "via": "email", "status": "completed"}]
+    }"#;
+
+    let stub = Stub::new(vec![
+        // Call 1: update traits + flip verified false -> true (no password)
+        ok(current),
+        ok(after_put_unverified),
+        ok(after_patch_verified),
+        // Call 2: update with password -> revoke before, PUT, revoke after
+        ok(after_patch_verified),
+        no_content(),
+        ok(after_patch_verified),
+        no_content(),
+        // Call 3: 404 NotFound
+        reply(404, ERROR_NOT_FOUND),
+    ])
+    .await;
+    let c = &stub.clients;
+
+    let edit_traits = AdminUpdateIdentity {
+        schema_id: None,
+        email: "a@example.com".into(),
+        email_verified: true,
+        first_name: Some("Ada".into()),
+        last_name: None,
+        preferred_language: None,
+        traits: serde_json::json!({
+            "email": "a@example.com",
+            "name": {"first": "Ada"},
+            "username": "alice",
+            "department": "sec"
+        }),
+        new_password: None,
+    };
+    let out1 = admin_update_identity(c, "i1", &edit_traits).await.unwrap();
+    assert!(out1.sessions_revoked);
+    assert!(out1.identity.verifiable_addresses.as_ref().unwrap()[0].verified);
+
+    let reset_pw = AdminUpdateIdentity {
+        new_password: Some("NewStrongPassword!42".into()),
+        ..edit_traits
+    };
+    assert!(!format!("{reset_pw:?}").contains("NewStrongPassword!42"));
+    let out2 = admin_update_identity(c, "i1", &reset_pw).await.unwrap();
+    assert!(out2.sessions_revoked);
+
+    assert!(matches!(
+        admin_update_identity(c, "missing", &reset_pw).await,
+        Err(AdminIdentityError::NotFound)
+    ));
+
+    let seen = stub.seen();
+    // Call 1: GET, PUT (no credentials), PATCH verifiable_addresses
+    seen[0].assert("GET", "/adm/admin/identities/i1", None);
+    seen[1].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[1].assert_json(
+        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"}}"#,
+    );
+    seen[2].assert("PATCH", "/adm/admin/identities/i1", None);
+    seen[2].assert_json(
+        r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"}]"#,
+    );
+    // Call 2: GET, DELETE sessions, PUT with credentials, DELETE sessions
+    seen[3].assert("GET", "/adm/admin/identities/i1", None);
+    seen[4].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+    seen[5].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[5].assert_json(
+        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
+    );
+    seen[6].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+}

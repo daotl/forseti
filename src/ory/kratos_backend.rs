@@ -54,6 +54,7 @@ pub(crate) async fn create_unverified_test_identity(
         schema_id: "default",
         traits: serde_json::json!({ "email": email, "name": { "first": "Prune", "last": "Test" } }),
         verifiable_addresses: None,
+        credentials: None,
     };
     let created = kratos::create_identity(&identity.clients, &body)
         .await
@@ -213,6 +214,24 @@ impl IdentityBackend for KratosBackend {
         last: &str,
     ) -> Result<Option<Identity>> {
         kratos::admin_create_identity_verified(&self.clients, schema_id, email, first, last).await
+    }
+
+    async fn admin_create_identity(
+        &self,
+        input: &crate::backend::identity::AdminCreateIdentity,
+    ) -> std::result::Result<Identity, crate::backend::identity::AdminIdentityError> {
+        kratos::admin_create_identity(&self.clients, input).await
+    }
+
+    async fn admin_update_identity(
+        &self,
+        id: &str,
+        input: &crate::backend::identity::AdminUpdateIdentity,
+    ) -> std::result::Result<
+        crate::backend::identity::AdminUpdateOutcome,
+        crate::backend::identity::AdminIdentityError,
+    > {
+        kratos::admin_update_identity(&self.clients, id, input).await
     }
 
     async fn admin_set_identity_language(&self, id: &str, lang: &str) -> Result<Identity> {

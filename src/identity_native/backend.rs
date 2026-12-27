@@ -17,6 +17,62 @@ fn not_found(id: &str) -> anyhow::Error {
     anyhow::anyhow!("identity {id} not found")
 }
 
+fn validate_native_admin_fields(
+    email: &str,
+    first: Option<&str>,
+    last: Option<&str>,
+    preferred_language: Option<&str>,
+) -> std::result::Result<(), crate::backend::identity::AdminIdentityError> {
+    use crate::backend::identity::AdminIdentityError;
+    store::ensure_mailable(email)
+        .map_err(|_| AdminIdentityError::InvalidInput("Enter a valid email address.".to_string()))?;
+    let max = store::NAME_MAX_CHARS;
+    if first.is_some_and(|s| s.chars().count() > max)
+        || last.is_some_and(|s| s.chars().count() > max)
+    {
+        return Err(AdminIdentityError::InvalidInput(format!(
+            "Name must be at most {max} characters."
+        )));
+    }
+    if let Some(lang) = preferred_language
+        && !lang.is_empty()
+        && !crate::locale::SUPPORTED.contains(&lang)
+    {
+        return Err(AdminIdentityError::InvalidInput(format!(
+            "Unsupported language: {lang}"
+        )));
+    }
+    Ok(())
+}
+
+impl NativeBackend {
+    async fn hash_admin_password(
+        &self,
+        raw: &str,
+        email: &str,
+    ) -> std::result::Result<String, crate::backend::identity::AdminIdentityError> {
+        use crate::backend::identity::AdminIdentityError;
+        if let Err(e) = super::password::check_policy(raw, email, self.settings.password_min_length)
+        {
+            return Err(AdminIdentityError::InvalidInput(e.message().2));
+        }
+        if let Some(breach_check) = &self.breach_check
+            && breach_check.is_breached(raw).await
+        {
+            return Err(AdminIdentityError::InvalidInput(
+                super::password::PolicyError::Breached.message().2,
+            ));
+        }
+        let hashed_password = super::password::hash(&self.hash_permits, raw.to_string())
+            .await
+            .map_err(|e| {
+                AdminIdentityError::Backend(anyhow::anyhow!("password hashing failed: {e}"))
+            })?;
+        serde_json::to_string(&super::password::PasswordConfig { hashed_password })
+            .map_err(|e| AdminIdentityError::Backend(e.into()))
+    }
+}
+
 fn no_session() -> anyhow::Error {
     anyhow::anyhow!("no live session cookie")
 }
@@ -232,6 +288,88 @@ impl IdentityBackend for NativeBackend {
                 .await?
                 .map(|i| self.with_sign_in_fact(i)),
         )
+    }
+
+    async fn admin_create_identity(
+        &self,
+        input: &crate::backend::identity::AdminCreateIdentity,
+    ) -> std::result::Result<Identity, crate::backend::identity::AdminIdentityError> {
+        use crate::backend::identity::AdminIdentityError;
+        validate_native_admin_fields(
+            &input.email,
+            input.first_name.as_deref(),
+            input.last_name.as_deref(),
+            input.preferred_language.as_deref(),
+        )?;
+        let password_config = match input.password.as_deref() {
+            Some(pw) => Some(self.hash_admin_password(pw, &input.email).await?),
+            None => None,
+        };
+        let created = store::admin_create(
+            &self.db,
+            &input.email,
+            input.first_name.as_deref(),
+            input.last_name.as_deref(),
+            input.preferred_language.as_deref(),
+            input.email_verified,
+            password_config.as_deref(),
+        )
+        .await
+        .map_err(AdminIdentityError::Backend)?;
+        match created {
+            Some(i) => Ok(self.with_sign_in_fact(i)),
+            None => Err(AdminIdentityError::EmailTaken),
+        }
+    }
+
+    async fn admin_update_identity(
+        &self,
+        id: &str,
+        input: &crate::backend::identity::AdminUpdateIdentity,
+    ) -> std::result::Result<
+        crate::backend::identity::AdminUpdateOutcome,
+        crate::backend::identity::AdminIdentityError,
+    > {
+        use crate::backend::identity::{AdminIdentityError, AdminUpdateOutcome};
+        validate_native_admin_fields(
+            &input.email,
+            input.first_name.as_deref(),
+            input.last_name.as_deref(),
+            input.preferred_language.as_deref(),
+        )?;
+        let password_config = match input.new_password.as_deref() {
+            Some(pw) => Some(self.hash_admin_password(pw, &input.email).await?),
+            None => None,
+        };
+        let row = match store::admin_update(
+            &self.db,
+            id,
+            &input.email,
+            input.first_name.as_deref(),
+            input.last_name.as_deref(),
+            input.preferred_language.as_deref(),
+            input.email_verified,
+            password_config.as_deref(),
+        )
+        .await
+        .map_err(AdminIdentityError::Backend)?
+        {
+            store::AdminUpdateResult::Updated(row) => row,
+            store::AdminUpdateResult::EmailTaken => return Err(AdminIdentityError::EmailTaken),
+            store::AdminUpdateResult::NotFound => return Err(AdminIdentityError::NotFound),
+        };
+        if password_config.is_some() {
+            self.queue_notice(&row, super::mail::Notice::PasswordChanged, None)
+                .await;
+        }
+        let identity = self
+            .admin_get_identity(id)
+            .await
+            .map_err(AdminIdentityError::Backend)?;
+        Ok(AdminUpdateOutcome {
+            identity,
+            sessions_revoked: true,
+        })
     }
 
     async fn admin_set_identity_language(&self, id: &str, lang: &str) -> Result<Identity> {
@@ -632,5 +770,217 @@ mod tests {
             .unwrap();
         assert_eq!(lang.state, Some(IdentityState::Inactive));
         assert_eq!(lang.traits.unwrap()["preferred_language"], "th");
+    }
+
+    #[tokio::test]
+    async fn admin_create_identity_works_with_closed_registration_and_validates_inputs() {
+        use crate::backend::identity::{AdminCreateIdentity, AdminIdentityError};
+
+        let db = crate::db::test_pool().await;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.identity.registration_enabled = false;
+        cfg.identity.password_breach_check = false;
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+
+        // Passwordless verified create works even when self-registration is closed.
+        let created = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "ops-user@example.test".into(),
+                email_verified: true,
+                first_name: Some("Ada".into()),
+                last_name: Some("Lovelace".into()),
+                preferred_language: Some("zh".into()),
+                traits: serde_json::json!({}),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.has_password, Some(false));
+        assert!(created.verifiable_addresses.as_ref().unwrap()[0].verified);
+        assert_eq!(
+            created.traits.as_ref().unwrap()["preferred_language"],
+            "zh"
+        );
+
+        // Duplicate email (case-insensitive) -> EmailTaken.
+        let dup = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "OPS-USER@example.test".into(),
+                email_verified: true,
+                first_name: None,
+                last_name: None,
+                preferred_language: None,
+                traits: serde_json::json!({}),
+                password: None,
+            })
+            .await;
+        assert!(matches!(dup, Err(AdminIdentityError::EmailTaken)));
+
+        // Too-short password -> InvalidInput.
+        let weak = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "weak@example.test".into(),
+                email_verified: false,
+                first_name: None,
+                last_name: None,
+                preferred_language: None,
+                traits: serde_json::json!({}),
+                password: Some("short".into()),
+            })
+            .await;
+        assert!(matches!(weak, Err(AdminIdentityError::InvalidInput(_))));
+
+        // Valid password + unverified email creates password credential.
+        let with_pw = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "pw-user@example.test".into(),
+                email_verified: false,
+                first_name: None,
+                last_name: None,
+                preferred_language: None,
+                traits: serde_json::json!({}),
+                password: Some("CorrectHorseBatteryStaple!99".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(with_pw.has_password, Some(true));
+        assert!(!with_pw.verifiable_addresses.as_ref().unwrap()[0].verified);
+    }
+
+    #[tokio::test]
+    async fn admin_update_identity_edits_fields_toggles_verification_and_resets_password() {
+        use crate::backend::identity::{AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity};
+
+        let db = crate::db::test_pool().await;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.identity.password_breach_check = false;
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+
+        let created = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "edit-me@example.test".into(),
+                email_verified: false,
+                first_name: Some("Old".into()),
+                last_name: Some("Name".into()),
+                preferred_language: Some("en".into()),
+                traits: serde_json::json!({}),
+                password: None,
+            })
+            .await
+            .unwrap();
+
+        let other = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "taken@example.test".into(),
+                email_verified: true,
+                first_name: None,
+                last_name: None,
+                preferred_language: None,
+                traits: serde_json::json!({}),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(created.id, other.id);
+
+        // Colliding email returns EmailTaken.
+        let collision = backend
+            .admin_update_identity(
+                &created.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "TAKEN@example.test".into(),
+                    email_verified: true,
+                    first_name: None,
+                    last_name: None,
+                    preferred_language: None,
+                    traits: serde_json::json!({}),
+                    new_password: None,
+                },
+            )
+            .await;
+        assert!(matches!(collision, Err(AdminIdentityError::EmailTaken)));
+
+        // Flip verified false -> true, update email/name/lang without setting password.
+        let out = backend
+            .admin_update_identity(
+                &created.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "renamed@example.test".into(),
+                    email_verified: true,
+                    first_name: Some("New".into()),
+                    last_name: Some("Person".into()),
+                    preferred_language: Some("de".into()),
+                    traits: serde_json::json!({}),
+                    new_password: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out.identity.traits.as_ref().unwrap()["email"],
+            "renamed@example.test"
+        );
+        assert!(out.identity.verifiable_addresses.as_ref().unwrap()[0].verified);
+        assert_eq!(out.identity.has_password, Some(false));
+        assert_eq!(
+            out.identity.traits.as_ref().unwrap()["preferred_language"],
+            "de"
+        );
+
+        // Establish a live session, then reset password and confirm session revocation + password set.
+        let sess = backend
+            .establish_browser_session(&created.id, "/", ORIGIN)
+            .await
+            .unwrap();
+        let active_before = backend.active_session_ids(&created.id).await.unwrap();
+        assert_eq!(active_before.len(), 1);
+        assert!(!sess.set_cookies.is_empty());
+
+        let reset = backend
+            .admin_update_identity(
+                &created.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "renamed@example.test".into(),
+                    email_verified: true,
+                    first_name: Some("New".into()),
+                    last_name: Some("Person".into()),
+                    preferred_language: Some("de".into()),
+                    traits: serde_json::json!({}),
+                    new_password: Some("BrandNewSecretPassword!88".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reset.sessions_revoked);
+        assert_eq!(reset.identity.has_password, Some(true));
+        let active_after = backend.active_session_ids(&created.id).await.unwrap();
+        assert!(active_after.is_empty());
+
+        // Missing identity -> NotFound.
+        let missing = backend
+            .admin_update_identity(
+                "00000000-0000-4000-8000-000000000000",
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "nobody@example.test".into(),
+                    email_verified: false,
+                    first_name: None,
+                    last_name: None,
+                    preferred_language: None,
+                    traits: serde_json::json!({}),
+                    new_password: None,
+                },
+            )
+            .await;
+        assert!(matches!(missing, Err(AdminIdentityError::NotFound)));
     }
 }
