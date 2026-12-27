@@ -554,14 +554,65 @@ pub struct AdminUpdateOutcome {
     /// Whether browser sessions were revoked (relevant when `new_password` was set).
     pub sessions_revoked: bool,
     /// True when the profile/password write succeeded on Kratos but a follow-up
-    /// verification-status patch failed after a password change had already committed.
+    /// verification-status patch failed after the write had already committed.
     pub verification_update_failed: bool,
+}
+
+/// Structured validation failures emitted by the Native backend so the admin UI
+/// can render them in the operator's locale.
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminValidationError {
+    InvalidEmail,
+    NameTooLong {
+        max: usize,
+    },
+    UnsupportedLanguage(String),
+    PasswordTooShort {
+        min_length: usize,
+        actual_length: usize,
+    },
+    PasswordTooLong {
+        max_length: usize,
+    },
+    PasswordTooSimilar,
+    PasswordBreached,
+}
+
+impl std::fmt::Display for AdminValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidEmail => f.write_str("Enter a valid email address."),
+            Self::NameTooLong { max } => write!(f, "Name must be at most {max} characters."),
+            Self::UnsupportedLanguage(lang) => write!(f, "Unsupported language: {lang}"),
+            Self::PasswordTooShort {
+                min_length,
+                actual_length,
+            } => write!(
+                f,
+                "The password must be at least {min_length} characters long, but got {actual_length}."
+            ),
+            Self::PasswordTooLong { max_length } => write!(
+                f,
+                "The password can not be used because it is longer than {max_length} characters."
+            ),
+            Self::PasswordTooSimilar => {
+                f.write_str("The password can not be used because it is too similar to the identifier.")
+            }
+            Self::PasswordBreached => f.write_str(
+                "The password can not be used because it has been found in data breaches and must no longer be used.",
+            ),
+        }
+    }
 }
 
 /// Typed failure for admin identity create/update calls.
 #[derive(Debug)]
 pub enum AdminIdentityError {
     EmailTaken,
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    Validation(AdminValidationError),
+    #[cfg_attr(not(feature = "identity-ory"), allow(dead_code))]
     InvalidInput(String),
     NotFound,
     Backend(anyhow::Error),
@@ -571,6 +622,7 @@ impl std::fmt::Display for AdminIdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AdminIdentityError::EmailTaken => f.write_str("email address already in use"),
+            AdminIdentityError::Validation(err) => std::fmt::Display::fmt(err, f),
             AdminIdentityError::InvalidInput(msg) => f.write_str(msg),
             AdminIdentityError::NotFound => f.write_str("identity not found"),
             AdminIdentityError::Backend(e) => write!(f, "{e:#}"),

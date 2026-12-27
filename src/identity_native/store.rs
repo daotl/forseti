@@ -1210,7 +1210,10 @@ pub(super) async fn admin_create(db: &DbPool, write: AdminWrite<'_>) -> Result<O
 
 /// Outcome of [`admin_update`].
 pub(super) enum AdminUpdateResult {
-    Updated(Box<IdentityRow>),
+    Updated {
+        row: Box<IdentityRow>,
+        creds: Vec<CredentialSummary>,
+    },
     EmailTaken,
     NotFound,
 }
@@ -1328,7 +1331,13 @@ pub(super) async fn admin_update(
             .find(&id)
             .select(IdentityRow::as_select())
             .first(c)?;
-        Ok(AdminUpdateResult::Updated(Box::new(updated)))
+        let creds = credential_summaries(c, std::slice::from_ref(&id))?
+            .remove(&id)
+            .unwrap_or_default();
+        Ok(AdminUpdateResult::Updated {
+            row: Box::new(updated),
+            creds,
+        })
     });
     match outcome {
         Ok(res) => Ok(res),

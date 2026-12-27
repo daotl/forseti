@@ -369,8 +369,9 @@ support_email = "support@example.com"
 # a limit off.
 # `registration_enabled`: false closes self-registration (password, passkey and
 # provider sign-up for an address without an account); accounts then come only
-# from SAML just-in-time sign-in. Register the first admin before turning it
-# off. The Kratos build uses `selfservice.flows.registration.enabled` instead.
+# from Tier-1 admin creation at `/admin/identities/new` or SAML just-in-time
+# sign-in. Register the first admin before turning it off. The Kratos build uses
+# `selfservice.flows.registration.enabled` instead.
 # `mail_template_dir`: native build only. Overrides for the verification,
 # recovery, sign-in code and notice mail, as `<kind>/` and `<kind>/<locale>/`
 # directories of minijinja templates (`email.subject.j2`, `email.body.txt.j2`,

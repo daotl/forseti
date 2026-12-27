@@ -732,35 +732,76 @@ fn kratos_error_reason(body: &str) -> String {
     }
 }
 
-/// Send an admin identity create/update request, mapping 409, 404, and 400/422 into
-/// [`AdminIdentityError`] without losing Kratos's validation message.
+enum IdentityWriteOutcome {
+    /// HTTP 2xx with a decoded identity body.
+    Ok(Box<wire::Identity>),
+    /// HTTP 2xx accepted by Kratos, but reading or decoding the response body failed.
+    AcceptedDecodeError(anyhow::Error),
+    /// Transport failure before acceptance or non-2xx HTTP status.
+    Err(AdminIdentityError),
+}
+
+/// Send an admin identity create/update request, distinguishing HTTP 2xx write
+/// acceptance with a body/decode failure from pre-write or non-2xx errors.
+async fn send_identity_write_outcome(
+    req: reqwest::RequestBuilder,
+    op: &'static str,
+) -> IdentityWriteOutcome {
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return IdentityWriteOutcome::Err(AdminIdentityError::Backend(anyhow::anyhow!(
+                "{op} transport error: {e}"
+            )));
+        }
+    };
+    let status = resp.status();
+    if status.is_success() {
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(e) => {
+                return IdentityWriteOutcome::AcceptedDecodeError(anyhow::anyhow!(
+                    "{op} body read error: {e}"
+                ));
+            }
+        };
+        return match serde_json::from_str::<wire::Identity>(&body) {
+            Ok(identity) => IdentityWriteOutcome::Ok(Box::new(identity)),
+            Err(e) => {
+                IdentityWriteOutcome::AcceptedDecodeError(anyhow::anyhow!("{op} decode error: {e}"))
+            }
+        };
+    }
+    let body = match resp.text().await {
+        Ok(b) => b,
+        Err(e) => {
+            return IdentityWriteOutcome::Err(AdminIdentityError::Backend(anyhow::anyhow!(
+                "{op} failed: status code {status} (body read error: {e})"
+            )));
+        }
+    };
+    let err = match status {
+        StatusCode::CONFLICT => AdminIdentityError::EmailTaken,
+        StatusCode::NOT_FOUND => AdminIdentityError::NotFound,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            AdminIdentityError::InvalidInput(kratos_error_reason(&body))
+        }
+        _ => AdminIdentityError::Backend(anyhow::anyhow!(
+            "{op} failed: status code {status}: {}",
+            truncate_chars(&body, STATUS_BODY_MAX_CHARS)
+        )),
+    };
+    IdentityWriteOutcome::Err(err)
+}
+
 async fn send_identity_write(
     req: reqwest::RequestBuilder,
     op: &'static str,
 ) -> std::result::Result<wire::Identity, AdminIdentityError> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AdminIdentityError::Backend(anyhow::anyhow!("{op} transport error: {e}")))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| AdminIdentityError::Backend(anyhow::anyhow!("{op} body read error: {e}")))?;
-    if status.is_success() {
-        return serde_json::from_str::<wire::Identity>(&body)
-            .map_err(|e| AdminIdentityError::Backend(anyhow::anyhow!("{op} decode error: {e}")));
-    }
-    match status {
-        StatusCode::CONFLICT => Err(AdminIdentityError::EmailTaken),
-        StatusCode::NOT_FOUND => Err(AdminIdentityError::NotFound),
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            Err(AdminIdentityError::InvalidInput(kratos_error_reason(&body)))
-        }
-        _ => Err(AdminIdentityError::Backend(anyhow::anyhow!(
-            "{op} failed: status code {status}: {}",
-            truncate_chars(&body, STATUS_BODY_MAX_CHARS)
-        ))),
+    match send_identity_write_outcome(req, op).await {
+        IdentityWriteOutcome::Ok(identity) => Ok(*identity),
+        IdentityWriteOutcome::AcceptedDecodeError(e) => Err(AdminIdentityError::Backend(e)),
+        IdentityWriteOutcome::Err(e) => Err(e),
     }
 }
 
@@ -836,6 +877,31 @@ pub async fn admin_update_identity(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| current.schema_id.clone());
+    let fallback_identity = Identity {
+        id: current.id.clone(),
+        schema_id: schema_id.clone(),
+        traits: Some(input.traits.clone()),
+        state: Some(state),
+        verifiable_addresses: current.verifiable_addresses.as_ref().map(|addrs| {
+            addrs
+                .iter()
+                .map(|a| crate::backend::identity::VerifiableAddress {
+                    id: a.id.clone(),
+                    value: a.value.clone(),
+                    via: match a.via {
+                        wire::ViaEnum::Email => "email".to_string(),
+                        wire::ViaEnum::Sms => "sms".to_string(),
+                    },
+                    status: a.status.clone(),
+                    verified: a.verified,
+                    verified_at: a.verified_at.clone(),
+                    created_at: a.created_at.clone(),
+                    updated_at: a.updated_at.clone(),
+                })
+                .collect()
+        }),
+        ..Default::default()
+    };
     let mut body = update_body(current, state, input.traits.clone());
     body.schema_id = schema_id;
     body.credentials = password_credentials(input.new_password.as_deref());
@@ -843,10 +909,22 @@ pub async fn admin_update_identity(
         .kratos_admin
         .request(Method::PUT, &identity_path(id))
         .json(&body);
-    let mut updated = send_identity_write(req, "kratos admin update_identity").await?;
+    let mut updated_opt =
+        match send_identity_write_outcome(req, "kratos admin update_identity").await {
+            IdentityWriteOutcome::Ok(identity) => Some(*identity),
+            IdentityWriteOutcome::AcceptedDecodeError(e) => {
+                tracing::error!(
+                    error = %e,
+                    id,
+                    "kratos admin update_identity accepted write, but response decode failed"
+                );
+                None
+            }
+            IdentityWriteOutcome::Err(e) => return Err(e),
+        };
 
-    // Revoke sessions immediately after PUT when a password was set so a later
-    // verification PATCH failure cannot skip post-write session revocation.
+    // Revoke sessions immediately after PUT when a password was set so a response
+    // decode error or verification PATCH failure cannot skip post-write revocation.
     let sessions_revoked = if setting_password {
         match admin_revoke_identity_sessions(clients, id).await {
             Ok(()) => true,
@@ -863,6 +941,33 @@ pub async fn admin_update_identity(
         true
     };
 
+    if updated_opt.is_none() {
+        match fetch_identity(clients, id, &[]).await {
+            Ok(recovered) => updated_opt = Some(recovered),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    id,
+                    "kratos admin update_identity recovery fetch failed after accepted PUT"
+                );
+                let target_email = input.email.to_lowercase();
+                let current_verified = fallback_identity
+                    .verifiable_addresses
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|a| a.via == "email" && a.value.to_lowercase() == target_email)
+                    .is_some_and(|a| a.verified);
+                return Ok(AdminUpdateOutcome {
+                    identity: fallback_identity,
+                    sessions_revoked,
+                    verification_update_failed: current_verified != input.email_verified,
+                });
+            }
+        }
+    }
+
+    let mut updated = updated_opt.expect("recovered or decoded identity");
     let target_email = input.email.to_lowercase();
     let matching_addr = updated
         .verifiable_addresses
@@ -899,15 +1004,14 @@ pub async fn admin_update_identity(
             match send_identity_write(patch_req, "kratos admin patch_identity (verification)").await
             {
                 Ok(patched) => updated = patched,
-                Err(e) if setting_password => {
+                Err(e) => {
                     tracing::error!(
                         error = ?e,
                         id,
-                        "password updated, but verification status patch failed"
+                        "identity write committed, but verification status patch failed"
                     );
                     verification_update_failed = true;
                 }
-                Err(e) => return Err(e),
             }
         }
         None if input.email_verified => {

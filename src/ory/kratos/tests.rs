@@ -2410,7 +2410,18 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
         ok(after_put_unverified),
         no_content(),
         reply(500, "{}"),
-        // Call 3: 404 NotFound
+        // Call 3: profile-only edit where PATCH fails after PUT -> reports partial success instead of Err
+        ok(current),
+        ok(after_put_unverified),
+        reply(500, "{}"),
+        // Call 4: password PUT returns 200 with truncated/invalid JSON -> still revokes sessions & recovers via GET
+        ok(current),
+        no_content(),
+        ok("{truncated"),
+        no_content(),
+        ok(after_put_unverified),
+        ok(after_patch_verified),
+        // Call 5: 404 NotFound
         reply(404, ERROR_NOT_FOUND),
     ])
     .await;
@@ -2438,12 +2449,21 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
 
     let reset_pw = AdminUpdateIdentity {
         new_password: Some("NewStrongPassword!42".into()),
-        ..edit_traits
+        ..edit_traits.clone()
     };
     assert!(!format!("{reset_pw:?}").contains("NewStrongPassword!42"));
     let out2 = admin_update_identity(c, "i1", &reset_pw).await.unwrap();
     assert!(out2.sessions_revoked);
     assert!(out2.verification_update_failed);
+
+    let out3 = admin_update_identity(c, "i1", &edit_traits).await.unwrap();
+    assert!(out3.sessions_revoked);
+    assert!(out3.verification_update_failed);
+
+    let out4 = admin_update_identity(c, "i1", &reset_pw).await.unwrap();
+    assert!(out4.sessions_revoked);
+    assert!(!out4.verification_update_failed);
+    assert!(out4.identity.verifiable_addresses.as_ref().unwrap()[0].verified);
 
     assert!(matches!(
         admin_update_identity(c, "missing", &reset_pw).await,
@@ -2470,4 +2490,15 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     );
     seen[6].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
     seen[7].assert("PATCH", "/adm/admin/identities/i1", None);
+    // Call 3: profile-only GET, PUT, PATCH (500 -> partial success)
+    seen[8].assert("GET", "/adm/admin/identities/i1", None);
+    seen[9].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[10].assert("PATCH", "/adm/admin/identities/i1", None);
+    // Call 4: accepted PUT with decode error still revokes sessions, recovers via GET, and PATCHes
+    seen[11].assert("GET", "/adm/admin/identities/i1", None);
+    seen[12].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+    seen[13].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[14].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+    seen[15].assert("GET", "/adm/admin/identities/i1", None);
+    seen[16].assert("PATCH", "/adm/admin/identities/i1", None);
 }

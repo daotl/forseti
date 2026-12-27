@@ -196,13 +196,14 @@ pub(crate) fn split_traits(
         extra.remove("preferred_language");
     }
     if let Some(serde_json::Value::Object(name_obj)) = extra.get_mut("name") {
+        let extracted_name = first_opt.is_some() || last_opt.is_some();
         if first_opt.is_some() {
             name_obj.remove("first");
         }
         if last_opt.is_some() {
             name_obj.remove("last");
         }
-        if name_obj.is_empty() {
+        if extracted_name && name_obj.is_empty() {
             extra.remove("name");
         }
     }
@@ -433,6 +434,54 @@ pub async fn new(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf)
     .render_with_error(ctx.chrome(&csrf), String::new())
 }
 
+fn translate_validation_error(
+    locale: &crate::locale::LanguageIdentifier,
+    err: &crate::backend::identity::AdminValidationError,
+) -> String {
+    use crate::backend::identity::AdminValidationError;
+    use fluent_templates::fluent_bundle::FluentValue;
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    match err {
+        AdminValidationError::InvalidEmail => {
+            crate::i18n::lookup(locale, "admin-identity-error-email-invalid")
+        }
+        AdminValidationError::NameTooLong { max } => {
+            let mut args: HashMap<Cow<'static, str>, FluentValue<'_>> = HashMap::new();
+            args.insert(Cow::Borrowed("max"), FluentValue::from(*max as i64));
+            crate::i18n::lookup_args(locale, "admin-identity-error-name-too-long", &args)
+        }
+        AdminValidationError::UnsupportedLanguage(lang) => {
+            let mut args: HashMap<Cow<'static, str>, FluentValue<'_>> = HashMap::new();
+            args.insert(Cow::Borrowed("lang"), FluentValue::from(lang.as_str()));
+            crate::i18n::lookup_args(locale, "admin-identity-error-unsupported-language", &args)
+        }
+        AdminValidationError::PasswordTooShort {
+            min_length,
+            actual_length,
+        } => crate::i18n::translate_ory(
+            locale,
+            4_000_032,
+            &serde_json::json!({
+                "min_length": min_length,
+                "actual_length": actual_length,
+            }),
+            &err.to_string(),
+        ),
+        AdminValidationError::PasswordTooLong { max_length } => {
+            let mut args: HashMap<Cow<'static, str>, FluentValue<'_>> = HashMap::new();
+            args.insert(Cow::Borrowed("max"), FluentValue::from(*max_length as i64));
+            crate::i18n::lookup_args(locale, "admin-identity-error-password-too-long", &args)
+        }
+        AdminValidationError::PasswordTooSimilar => {
+            crate::i18n::lookup(locale, "admin-identity-error-password-too-similar")
+        }
+        AdminValidationError::PasswordBreached => {
+            crate::i18n::lookup(locale, "admin-identity-error-password-breached")
+        }
+    }
+}
+
 pub async fn create(
     State(state): State<AppState>,
     actx: AuditCtx,
@@ -493,6 +542,10 @@ pub async fn create(
         Err(AdminIdentityError::EmailTaken) => view.render_with_error(
             ctx.chrome(&csrf),
             crate::i18n::lookup(&ctx.locale, "admin-identity-error-email-taken"),
+        ),
+        Err(AdminIdentityError::Validation(err)) => view.render_with_error(
+            ctx.chrome(&csrf),
+            translate_validation_error(&ctx.locale, &err),
         ),
         Err(AdminIdentityError::InvalidInput(msg)) => {
             view.render_with_error(ctx.chrome(&csrf), msg)
@@ -686,13 +739,21 @@ pub async fn update(
                 crate::i18n::lookup(&ctx.locale, "flash-identity-updated")
             };
             if verification_update_failed {
-                flash_msg.push_str(" Email verification status could not be updated.");
+                flash_msg.push(' ');
+                flash_msg.push_str(&crate::i18n::lookup(
+                    &ctx.locale,
+                    "flash-identity-verification-update-failed",
+                ));
             }
             state.flash_redirect(&view.cancel_url, &flash_msg)
         }
         Err(AdminIdentityError::EmailTaken) => view.render_with_error(
             ctx.chrome(&csrf),
             crate::i18n::lookup(&ctx.locale, "admin-identity-error-email-taken"),
+        ),
+        Err(AdminIdentityError::Validation(err)) => view.render_with_error(
+            ctx.chrome(&csrf),
+            translate_validation_error(&ctx.locale, &err),
         ),
         Err(AdminIdentityError::InvalidInput(msg)) => {
             view.render_with_error(ctx.chrome(&csrf), msg)
@@ -2658,6 +2719,20 @@ mod traits_tests {
             Err(TraitsMergeError::Conflict)
         );
 
+        // Originally empty `name: {}` object stays in extra traits so saving preserves it.
+        let empty_name = serde_json::json!({
+            "email": "empty@example.com",
+            "name": {}
+        });
+        let (_, f, l, _, extra_empty_name) = split_traits(Some(&empty_name));
+        assert!(f.is_empty() && l.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extra_empty_name).unwrap(),
+            serde_json::json!({"name": {}})
+        );
+        let kept = merge_traits("empty@example.com", None, None, None, &extra_empty_name).unwrap();
+        assert_eq!(kept["name"], serde_json::json!({}));
+
         // Unsupported preferred_language stays in extra traits JSON so editing never drops it.
         let custom_lang = serde_json::json!({
             "email": "ja@example.com",
@@ -2671,6 +2746,47 @@ mod traits_tests {
         );
         let round_tripped = merge_traits("ja@example.com", None, None, None, &extra_lang).unwrap();
         assert_eq!(round_tripped["preferred_language"], "ja");
+    }
+
+    #[test]
+    fn validation_errors_and_partial_verification_flash_localize_in_all_locales() {
+        use crate::backend::identity::AdminValidationError;
+        let en: crate::locale::LanguageIdentifier = "en".parse().unwrap();
+        let cases = [
+            AdminValidationError::InvalidEmail,
+            AdminValidationError::NameTooLong { max: 256 },
+            AdminValidationError::UnsupportedLanguage("xx".into()),
+            AdminValidationError::PasswordTooShort {
+                min_length: 15,
+                actual_length: 4,
+            },
+            AdminValidationError::PasswordTooLong { max_length: 256 },
+            AdminValidationError::PasswordTooSimilar,
+            AdminValidationError::PasswordBreached,
+        ];
+        for tag in crate::locale::SUPPORTED {
+            let loc: crate::locale::LanguageIdentifier = tag.parse().unwrap();
+            let flash = crate::i18n::lookup(&loc, "flash-identity-verification-update-failed");
+            assert!(
+                !flash.contains("flash-identity-verification-update-failed"),
+                "{tag}: {flash}"
+            );
+            for err in &cases {
+                let localized = super::translate_validation_error(&loc, err);
+                assert!(!localized.is_empty(), "{tag}: {err:?}");
+                assert!(
+                    !localized.contains("{ $") && !localized.contains("admin-identity-error-"),
+                    "{tag}: unresolved placeholder in {localized:?}"
+                );
+                if *tag != "en" {
+                    let en_text = super::translate_validation_error(&en, err);
+                    assert_ne!(
+                        localized, en_text,
+                        "{tag} fell back to English for {err:?}: {localized:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

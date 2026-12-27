@@ -27,25 +27,24 @@ fn validate_native_admin_fields(
     last: Option<&str>,
     preferred_language: Option<&str>,
 ) -> std::result::Result<(), crate::backend::identity::AdminIdentityError> {
-    use crate::backend::identity::AdminIdentityError;
-    store::ensure_mailable(email).map_err(|_| {
-        AdminIdentityError::InvalidInput("Enter a valid email address.".to_string())
-    })?;
+    use crate::backend::identity::{AdminIdentityError, AdminValidationError};
+    store::ensure_mailable(email)
+        .map_err(|_| AdminIdentityError::Validation(AdminValidationError::InvalidEmail))?;
     let max = store::NAME_MAX_CHARS;
     if first.is_some_and(|s| s.chars().count() > max)
         || last.is_some_and(|s| s.chars().count() > max)
     {
-        return Err(AdminIdentityError::InvalidInput(format!(
-            "Name must be at most {max} characters."
-        )));
+        return Err(AdminIdentityError::Validation(
+            AdminValidationError::NameTooLong { max },
+        ));
     }
     if let Some(lang) = preferred_language
         && !lang.is_empty()
         && !crate::locale::SUPPORTED.contains(&lang)
     {
-        return Err(AdminIdentityError::InvalidInput(format!(
-            "Unsupported language: {lang}"
-        )));
+        return Err(AdminIdentityError::Validation(
+            AdminValidationError::UnsupportedLanguage(lang.to_string()),
+        ));
     }
     Ok(())
 }
@@ -56,16 +55,32 @@ impl NativeBackend {
         raw: &str,
         email: &str,
     ) -> std::result::Result<String, crate::backend::identity::AdminIdentityError> {
-        use crate::backend::identity::AdminIdentityError;
+        use crate::backend::identity::{AdminIdentityError, AdminValidationError};
         if let Err(e) = super::password::check_policy(raw, email, self.settings.password_min_length)
         {
-            return Err(AdminIdentityError::InvalidInput(e.message().2));
+            let err = match e {
+                super::password::PolicyError::TooShort {
+                    min_length,
+                    actual_length,
+                } => AdminValidationError::PasswordTooShort {
+                    min_length,
+                    actual_length,
+                },
+                super::password::PolicyError::TooLong { max_length, .. } => {
+                    AdminValidationError::PasswordTooLong { max_length }
+                }
+                super::password::PolicyError::TooSimilar => {
+                    AdminValidationError::PasswordTooSimilar
+                }
+                super::password::PolicyError::Breached => AdminValidationError::PasswordBreached,
+            };
+            return Err(AdminIdentityError::Validation(err));
         }
         if let Some(breach_check) = &self.breach_check
             && breach_check.is_breached(raw).await
         {
-            return Err(AdminIdentityError::InvalidInput(
-                super::password::PolicyError::Breached.message().2,
+            return Err(AdminIdentityError::Validation(
+                AdminValidationError::PasswordBreached,
             ));
         }
         let hashed_password = super::password::hash(&self.hash_permits, raw.to_string())
@@ -346,7 +361,7 @@ impl IdentityBackend for NativeBackend {
             Some(pw) => Some(self.hash_admin_password(pw, email).await?),
             None => None,
         };
-        let row = match store::admin_update(
+        let (row, creds) = match store::admin_update(
             &self.db,
             id,
             store::AdminWrite {
@@ -361,7 +376,7 @@ impl IdentityBackend for NativeBackend {
         .await
         .map_err(AdminIdentityError::Backend)?
         {
-            store::AdminUpdateResult::Updated(row) => row,
+            store::AdminUpdateResult::Updated { row, creds } => (row, creds),
             store::AdminUpdateResult::EmailTaken => return Err(AdminIdentityError::EmailTaken),
             store::AdminUpdateResult::NotFound => return Err(AdminIdentityError::NotFound),
         };
@@ -369,9 +384,8 @@ impl IdentityBackend for NativeBackend {
             self.queue_notice(&row, super::mail::Notice::PasswordChanged, None)
                 .await;
         }
-        let identity = self
-            .admin_get_identity(id)
-            .await
+        let identity = store::to_identity(*row, creds)
+            .map(|i| self.with_sign_in_fact(i))
             .map_err(AdminIdentityError::Backend)?;
         Ok(AdminUpdateOutcome {
             identity,
@@ -823,7 +837,7 @@ mod tests {
             .await;
         assert!(matches!(dup, Err(AdminIdentityError::EmailTaken)));
 
-        // Too-short password -> InvalidInput.
+        // Too-short password -> structured Validation error.
         let weak = backend
             .admin_create_identity(&AdminCreateIdentity {
                 schema_id: "default".into(),
@@ -836,7 +850,12 @@ mod tests {
                 password: Some("short".into()),
             })
             .await;
-        assert!(matches!(weak, Err(AdminIdentityError::InvalidInput(_))));
+        assert!(matches!(
+            weak,
+            Err(AdminIdentityError::Validation(
+                crate::backend::identity::AdminValidationError::PasswordTooShort { .. }
+            ))
+        ));
 
         // Valid password + unverified email creates password credential.
         let with_pw = backend
