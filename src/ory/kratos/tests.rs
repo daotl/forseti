@@ -2322,7 +2322,10 @@ async fn admin_create_identity_handles_password_verification_and_errors() {
         password: Some("SuperSecretPassword!99".into()),
     };
     assert!(!format!("{with_pw:?}").contains("SuperSecretPassword!99"));
-    assert_eq!(admin_create_identity(c, &with_pw).await.unwrap().id, FULL_ID);
+    assert_eq!(
+        admin_create_identity(c, &with_pw).await.unwrap().id,
+        FULL_ID
+    );
 
     let without_pw = AdminCreateIdentity {
         schema_id: "custom".into(),
@@ -2401,11 +2404,12 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
         ok(current),
         ok(after_put_unverified),
         ok(after_patch_verified),
-        // Call 2: update with password -> revoke before, PUT, revoke after
-        ok(after_patch_verified),
+        // Call 2: update with password + flip verified (PATCH fails after PUT -> still revokes sessions & succeeds with warning flag)
+        ok(current),
         no_content(),
-        ok(after_patch_verified),
+        ok(after_put_unverified),
         no_content(),
+        reply(500, "{}"),
         // Call 3: 404 NotFound
         reply(404, ERROR_NOT_FOUND),
     ])
@@ -2429,6 +2433,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     };
     let out1 = admin_update_identity(c, "i1", &edit_traits).await.unwrap();
     assert!(out1.sessions_revoked);
+    assert!(!out1.verification_update_failed);
     assert!(out1.identity.verifiable_addresses.as_ref().unwrap()[0].verified);
 
     let reset_pw = AdminUpdateIdentity {
@@ -2438,6 +2443,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     assert!(!format!("{reset_pw:?}").contains("NewStrongPassword!42"));
     let out2 = admin_update_identity(c, "i1", &reset_pw).await.unwrap();
     assert!(out2.sessions_revoked);
+    assert!(out2.verification_update_failed);
 
     assert!(matches!(
         admin_update_identity(c, "missing", &reset_pw).await,
@@ -2455,7 +2461,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     seen[2].assert_json(
         r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"}]"#,
     );
-    // Call 2: GET, DELETE sessions, PUT with credentials, DELETE sessions
+    // Call 2: GET, DELETE sessions, PUT with credentials, DELETE sessions BEFORE PATCH
     seen[3].assert("GET", "/adm/admin/identities/i1", None);
     seen[4].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
     seen[5].assert("PUT", "/adm/admin/identities/i1", None);
@@ -2463,4 +2469,5 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
         r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
     );
     seen[6].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+    seen[7].assert("PATCH", "/adm/admin/identities/i1", None);
 }

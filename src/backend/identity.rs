@@ -553,6 +553,9 @@ pub struct AdminUpdateOutcome {
     pub identity: Identity,
     /// Whether browser sessions were revoked (relevant when `new_password` was set).
     pub sessions_revoked: bool,
+    /// True when the profile/password write succeeded on Kratos but a follow-up
+    /// verification-status patch failed after a password change had already committed.
+    pub verification_update_failed: bool,
 }
 
 /// Typed failure for admin identity create/update calls.

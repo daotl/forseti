@@ -1151,38 +1151,30 @@ pub(super) async fn list_by_ids(db: &DbPool, ids: Vec<String>) -> Result<Vec<Ide
     with_credentials(db, rows).await
 }
 
+/// Parameters for [`admin_create`] and [`admin_update`].
+pub(super) struct AdminWrite<'a> {
+    pub(super) email: &'a str,
+    pub(super) first_name: Option<&'a str>,
+    pub(super) last_name: Option<&'a str>,
+    pub(super) preferred_language: Option<&'a str>,
+    pub(super) verified: bool,
+    pub(super) password_config: Option<&'a str>,
+}
+
 /// Insert an active identity with optional preferred language and optional password credential
 /// in one transaction; `Ok(None)` when the email address is already taken.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn admin_create(
-    db: &DbPool,
-    email: &str,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    preferred_language: Option<&str>,
-    verified: bool,
-    password_config: Option<&str>,
-) -> Result<Option<Identity>> {
-    ensure_mailable(email)?;
-    let now = crate::db::now_rfc3339();
-    let row = IdentityRow {
-        id: uuid::Uuid::new_v4().to_string(),
-        email: email.to_string(),
-        email_norm: email_norm(email),
-        email_verified_at: verified.then(|| now.clone()),
-        first_name: first_name.map(str::to_string),
-        last_name: last_name.map(str::to_string),
-        preferred_language: preferred_language.map(str::to_string),
-        state: state_str(IdentityState::Active).to_string(),
-        state_changed_at: now.clone(),
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        metadata_public: None,
-        metadata_admin: None,
-        first_verified_at: verified.then(|| now.clone()),
-    };
+pub(super) async fn admin_create(db: &DbPool, write: AdminWrite<'_>) -> Result<Option<Identity>> {
+    ensure_mailable(write.email)?;
+    let mut row = unsaved_row(
+        write.email,
+        write.first_name,
+        write.last_name,
+        write.verified,
+    );
+    row.preferred_language = write.preferred_language.map(str::to_string);
+    let now = row.created_at.clone();
     let insert = row.clone();
-    let config = password_config.map(str::to_string);
+    let config = write.password_config.map(str::to_string);
     let outcome = serialized_txn!(db, (), Taken, |c| {
         diesel::insert_into(identities::table)
             .values(&insert)
@@ -1225,27 +1217,23 @@ pub(super) enum AdminUpdateResult {
 
 /// Update an identity's email, verification state, profile fields, preferred language, and optional
 /// password credential in one transaction behind `identity_lock`. Changing email drops any pending
-/// self-service verification flows; setting a password clears password failure counts and revokes
-/// every live browser session of the identity.
-#[allow(clippy::too_many_arguments)]
+/// self-service verification flows and outstanding codes for the identity; setting a password
+/// clears password failure counts, revokes every live browser session, and retires sign-in/recovery
+/// codes.
 pub(super) async fn admin_update(
     db: &DbPool,
     id: &str,
-    email: &str,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    preferred_language: Option<&str>,
-    verified: bool,
-    password_config: Option<&str>,
+    write: AdminWrite<'_>,
 ) -> Result<AdminUpdateResult> {
-    ensure_mailable(email)?;
+    ensure_mailable(write.email)?;
     let id = id.to_string();
-    let email = email.to_string();
+    let email = write.email.to_string();
     let norm = email_norm(&email);
-    let first = first_name.map(str::to_string);
-    let last = last_name.map(str::to_string);
-    let lang = preferred_language.map(str::to_string);
-    let config = password_config.map(str::to_string);
+    let first = write.first_name.map(str::to_string);
+    let last = write.last_name.map(str::to_string);
+    let lang = write.preferred_language.map(str::to_string);
+    let verified = write.verified;
+    let config = write.password_config.map(str::to_string);
     let now = crate::db::now_rfc3339();
     let outcome = serialized_txn!(db, AdminUpdateResult, Taken, |c| {
         identity_lock(id.clone()).execute(c)?;
@@ -1262,13 +1250,19 @@ pub(super) async fn admin_update(
             if email_changed {
                 Some(now.clone())
             } else {
-                existing.email_verified_at.clone().or_else(|| Some(now.clone()))
+                existing
+                    .email_verified_at
+                    .clone()
+                    .or_else(|| Some(now.clone()))
             }
         } else {
             None
         };
         let new_first_verified_at = if verified {
-            existing.first_verified_at.clone().or_else(|| Some(now.clone()))
+            existing
+                .first_verified_at
+                .clone()
+                .or_else(|| Some(now.clone()))
         } else {
             existing.first_verified_at.clone()
         };
@@ -1298,6 +1292,8 @@ pub(super) async fn admin_update(
                 .execute(c)?;
             diesel::delete(identity_flows::table.filter(identity_flows::id.eq_any(&pending)))
                 .execute(c)?;
+            diesel::delete(identity_codes::table.filter(identity_codes::identity_id.eq(&id)))
+                .execute(c)?;
         }
         if let Some(config) = &config {
             let updated_cred = diesel::update(
@@ -1326,6 +1322,7 @@ pub(super) async fn admin_update(
             }
             failures::clear_in(c, &id, &[Factor::Password])?;
             session::revoke_live_in(c, &id, None, &now)?;
+            codes::retire_sign_in_codes(c, &id)?;
         }
         let updated: IdentityRow = identities::table
             .find(&id)
