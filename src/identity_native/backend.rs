@@ -1290,8 +1290,9 @@ mod tests {
             .unwrap()
         );
 
-        // Editing a never-verified self-registered account (e.g. setting an initial password while
-        // keeping email_verified = false) stamps admin_provisioned so verify_recovered preserves it.
+        // Editing a never-verified self-registered account while keeping email_verified = false
+        // must NOT retroactively stamp admin_provisioned, so pre-hijacking defenses (verify_recovered
+        // reset, /claim-email, and unverified-prune) stay intact.
         let self_reg = store::create(
             &db,
             "selfreg-unv@example.test",
@@ -1310,35 +1311,25 @@ mod tests {
                     email: "selfreg-unv@example.test".into(),
                     email_verified: false,
                     first_name: Some("Self".into()),
-                    last_name: Some("Managed".into()),
+                    last_name: Some("Edited".into()),
                     preferred_language: None,
                     traits: serde_json::json!({}),
-                    new_password: Some("AdminEditedUnverified!55".into()),
+                    new_password: None,
                 },
             )
             .await
             .unwrap();
-        assert!(edited.identity.is_admin_provisioned());
+        assert!(!edited.identity.is_admin_provisioned());
         let (verified_self, self_reset) =
             store::verify_recovered(&db, &self_reg.id, "selfreg-unv@example.test", false)
                 .await
                 .unwrap()
-                .expect("verified in place");
+                .expect("verified via reset");
         assert!(
-            self_reset.is_none(),
-            "admin-edited unverified account must not be wiped on verification"
+            self_reset.is_some(),
+            "never-verified self-registered account must still reset on verify_recovered"
         );
-        assert_eq!(verified_self.id, self_reg.id);
-        let (phc_self, _) = stored_password_hash(&db, &self_reg.id).await;
-        assert!(
-            crate::identity_native::password::verify(
-                &backend.hash_permits,
-                "AdminEditedUnverified!55".into(),
-                Some(phc_self),
-            )
-            .await
-            .unwrap()
-        );
+        assert_ne!(verified_self.id, self_reg.id);
     }
 
     async fn stored_password_hash(db: &crate::db::DbPool, id: &str) -> (String, i32) {

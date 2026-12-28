@@ -878,10 +878,9 @@ fn stamp_metadata_admin_bool(
 
 /// Admin UI identity update: round-trips metadata, state, and schema; updates traits and
 /// optional password (revoking sessions immediately after PUT); stamps
-/// `metadata_admin.forseti_ever_verified` whenever the identity was previously verified
-/// (or `metadata_admin.forseti_admin_provisioned` when editing an unverified identity while
-/// leaving it unverified); and patches `verifiable_addresses` when the resulting email
-/// verification flag differs from the requested state.
+/// `metadata_admin.forseti_ever_verified` whenever the identity was previously verified;
+/// and patches `verifiable_addresses` when the resulting email verification flag differs
+/// from the requested state.
 pub async fn admin_update_identity(
     clients: &KratosClients,
     id: &str,
@@ -948,12 +947,6 @@ pub async fn admin_update_identity(
         body.metadata_admin = stamp_metadata_admin_bool(
             body.metadata_admin,
             crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED,
-            true,
-        );
-    } else {
-        body.metadata_admin = stamp_metadata_admin_bool(
-            body.metadata_admin,
-            crate::backend::identity::METADATA_ADMIN_PROVISIONED,
             true,
         );
     }

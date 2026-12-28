@@ -1183,6 +1183,7 @@ pub(super) async fn admin_create(db: &DbPool, write: AdminWrite<'_>) -> Result<O
     }
     let now = row.created_at.clone();
     let insert = row.clone();
+    let has_password = write.password_config.is_some();
     let config = write.password_config.map(str::to_string);
     let outcome = serialized_txn!(db, (), Taken, |c| {
         diesel::insert_into(identities::table)
@@ -1209,27 +1210,21 @@ pub(super) async fn admin_create(db: &DbPool, write: AdminWrite<'_>) -> Result<O
     });
     match outcome {
         Ok(()) => {
-            let mut list = with_credentials(db, vec![row]).await?;
-            Ok(list.pop())
+            let creds = if has_password {
+                vec![CredentialSummary {
+                    kind: "password".to_string(),
+                    version: 0,
+                    created_at: row.created_at.clone(),
+                    updated_at: row.updated_at.clone(),
+                    identifiers: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            to_identity(row, creds).map(Some)
         }
         Err(Taken::Address) => Ok(None),
         Err(Taken::Db(e)) => Err(e.into()),
-    }
-}
-
-/// Stamp a boolean key into a serialized `metadata_admin` JSON object, preserving other keys
-/// and creating an object when absent.
-fn stamp_metadata_admin_bool_json(current: Option<&str>, key: &str, value: bool) -> Option<String> {
-    match current {
-        None => Some(serde_json::json!({ key: value }).to_string()),
-        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
-            Ok(serde_json::Value::Object(mut map)) => {
-                map.insert(key.to_string(), serde_json::Value::Bool(value));
-                serde_json::to_string(&serde_json::Value::Object(map)).ok()
-            }
-            Ok(serde_json::Value::Null) => Some(serde_json::json!({ key: value }).to_string()),
-            _ => Some(raw.to_string()),
-        },
     }
 }
 
@@ -1294,15 +1289,6 @@ pub(super) async fn admin_update(
         } else {
             existing.first_verified_at.clone()
         };
-        let new_metadata_admin = if new_first_verified_at.is_none() {
-            stamp_metadata_admin_bool_json(
-                existing.metadata_admin.as_deref(),
-                crate::backend::identity::METADATA_ADMIN_PROVISIONED,
-                true,
-            )
-        } else {
-            existing.metadata_admin.clone()
-        };
         diesel::update(identities::table.find(&id))
             .set((
                 identities::email.eq(&email),
@@ -1312,7 +1298,6 @@ pub(super) async fn admin_update(
                 identities::preferred_language.eq(&lang),
                 identities::email_verified_at.eq(&new_email_verified_at),
                 identities::first_verified_at.eq(&new_first_verified_at),
-                identities::metadata_admin.eq(&new_metadata_admin),
                 identities::updated_at.eq(&now),
             ))
             .execute(c)

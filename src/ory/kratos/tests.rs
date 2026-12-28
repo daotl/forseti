@@ -2467,7 +2467,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     seen[0].assert("GET", "/adm/admin/identities/i1", None);
     seen[1].assert("PUT", "/adm/admin/identities/i1", None);
     seen[1].assert_json(
-        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1","forseti_admin_provisioned":true},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"}}"#,
+        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"}}"#,
     );
     seen[2].assert("PATCH", "/adm/admin/identities/i1", None);
     seen[2].assert_json(
@@ -2477,7 +2477,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     seen[3].assert("GET", "/adm/admin/identities/i1", None);
     seen[4].assert("PUT", "/adm/admin/identities/i1", None);
     seen[4].assert_json(
-        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1","forseti_admin_provisioned":true},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
+        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
     );
     seen[5].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
     seen[6].assert("PATCH", "/adm/admin/identities/i1", None);

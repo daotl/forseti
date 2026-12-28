@@ -710,7 +710,20 @@ pub async fn update(
                 }
                 let _ = audit::log(&state.db, event).await;
             }
-            if verification_changed {
+            if verification_update_failed {
+                let _ = audit::log(
+                    &state.db,
+                    ctx.audit_event(action::ADMIN_IDENTITY_VERIFICATION_CHANGED, &actx)
+                        .target(target_kind::IDENTITY, id.clone())
+                        .metadata(crate::audit_metadata!(
+                            "requested_verified" => view.email_verified,
+                            "actual_verified" => now_verified,
+                        ))
+                        .failed("verification status patch failed")
+                        .critical(),
+                )
+                .await;
+            } else if verification_changed {
                 let _ = audit::log(
                     &state.db,
                     ctx.audit_event(action::ADMIN_IDENTITY_VERIFICATION_CHANGED, &actx)
@@ -720,7 +733,9 @@ pub async fn update(
                 )
                 .await;
             }
-            if traits_changed || (!setting_password && !verification_changed) {
+            if traits_changed
+                || (!setting_password && !verification_changed && !verification_update_failed)
+            {
                 let _ = audit::log(
                     &state.db,
                     ctx.audit_event(action::ADMIN_IDENTITY_UPDATED, &actx)
@@ -2351,9 +2366,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_and_edit_pages_require_tier1_admin_and_csrf() {
-        let (state, _) = stub(StatusCode::NO_CONTENT).await;
+        let (state, log) = stub(StatusCode::NO_CONTENT).await;
 
-        // Non-allowlisted AAL2 user (e.g. Tier-2 org owner) gets 403 on create and edit.
+        // Non-allowlisted AAL2 user (e.g. Tier-2 org owner) gets 403 on GET and POST create/edit.
         let as_non_admin = |mut req: Request<Body>| {
             let state = state.clone();
             async move {
@@ -2390,26 +2405,77 @@ mod tests {
             }
         };
 
-        for uri in [
+        let post_uris = [
             "/admin/identities/new".to_string(),
             "/admin/identities/new?org=acme".to_string(),
             format!("/admin/identities/{ID}/edit"),
             format!("/admin/identities/{ID}/edit?org=acme"),
-        ] {
-            let resp = as_non_admin(Request::get(&uri).body(Body::empty()).unwrap()).await;
+        ];
+        let valid_form = format!("_csrf={CSRF}&email=new%40example.test");
+
+        for uri in &post_uris {
+            let resp = as_non_admin(Request::get(uri).body(Body::empty()).unwrap()).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "GET {uri}");
+
+            let resp = as_non_admin(
+                Request::post(uri)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(valid_form.clone()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "POST {uri}");
         }
 
-        // Missing CSRF token on POST is refused with 403.
-        let resp = as_admin(
-            &state,
-            Request::post("/admin/identities/new")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("email=new%40example.test"))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // Tier-1 admin at AAL1 is bounced to AAL2 step-up on both create and edit POSTs.
+        for uri in [
+            "/admin/identities/new".to_string(),
+            format!("/admin/identities/{ID}/edit"),
+        ] {
+            let resp = as_admin_at(
+                &state,
+                Request::post(&uri)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(valid_form.clone()))
+                    .unwrap(),
+                Aal::Aal1,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "AAL1 POST {uri}");
+            let loc = resp.headers()[header::LOCATION].to_str().unwrap();
+            assert!(
+                loc.contains("aal=aal2"),
+                "AAL1 POST {uri} must redirect to AAL2: {loc}"
+            );
+        }
+
+        // Missing CSRF token on both create and edit POSTs is refused with 403.
+        for uri in [
+            "/admin/identities/new".to_string(),
+            format!("/admin/identities/{ID}/edit"),
+        ] {
+            let resp = as_admin(
+                &state,
+                Request::post(&uri)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("email=new%40example.test"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "no-CSRF POST {uri}");
+        }
+
+        // None of the rejected requests above may have performed any mutating Kratos call.
+        {
+            let calls = log.lock().unwrap();
+            assert!(
+                !calls.iter().any(|c| c.starts_with("POST ")
+                    || c.starts_with("PUT ")
+                    || c.starts_with("PATCH ")
+                    || c.starts_with("DELETE ")),
+                "rejected auth/AAL/CSRF requests must not mutate Kratos: {calls:?}"
+            );
+        }
 
         // List and detail pages surface Create and Edit links.
         let list_html = get(&state, "/admin/identities").await;
@@ -2831,7 +2897,9 @@ mod tests {
             assert_eq!(audits[0]["op_sessions_revoked"], false);
         }
 
-        // 3. Kratos verification PATCH fails -> verification warning appended to flash.
+        // 3. Kratos verification PATCH fails -> verification warning appended to flash AND
+        // critical failed ADMIN_IDENTITY_VERIFICATION_CHANGED audit row recorded (without a
+        // misleading ADMIN_IDENTITY_UPDATED row when only verification was toggled).
         let (state, _, resp) = run_case(
             UpdateStubCfg {
                 put_status: StatusCode::OK,
@@ -2839,13 +2907,28 @@ mod tests {
                 patch_status: StatusCode::INTERNAL_SERVER_ERROR,
                 oauth_delete_status: StatusCode::NO_CONTENT,
             },
-            valid_pw,
+            "",
         )
         .await;
         let page = follow_flash(&state, resp).await;
         assert!(
             page.contains("Email verification status could not be updated."),
             "{page}"
+        );
+        let ver_audits = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_VERIFICATION_CHANGED,
+        )
+        .await;
+        assert_eq!(ver_audits.len(), 1);
+        assert_eq!(ver_audits[0]["requested_verified"], true);
+        assert_eq!(ver_audits[0]["actual_verified"], false);
+        assert_eq!(ver_audits[0]["error"], "verification status patch failed");
+        let upd_audits =
+            audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_UPDATED).await;
+        assert!(
+            upd_audits.is_empty(),
+            "failed verification-only toggle must not log a clean ADMIN_IDENTITY_UPDATED: {upd_audits:?}"
         );
 
         // 4. Kratos PUT fails while setting password -> failed critical audit row + no password echo.
