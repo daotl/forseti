@@ -5,6 +5,8 @@
 //! member's whole account. Org owners get their member view from
 //! `/settings/organization/members` instead.
 
+use std::collections::{BTreeMap, HashSet};
+
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -17,7 +19,7 @@ use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
     AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity, AdminUpdateOutcome, Identity,
-    PasswordRemoved,
+    IdentitySchemaDoc, PasswordRemoved,
 };
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, RequireAdmin};
@@ -97,6 +99,264 @@ struct IdentitiesListTemplate {
     has_prev: bool,
 }
 
+struct SchemaSwitchLink {
+    id: String,
+    href: String,
+    active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DynamicTraitField {
+    pub key: String,
+    pub label: String,
+    pub required: bool,
+    pub input_type: &'static str,
+    pub options: Vec<String>,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemaTraitsLayout {
+    pub show_first_name: bool,
+    pub show_last_name: bool,
+    pub first_name_required: bool,
+    pub last_name_required: bool,
+    pub show_preferred_language: bool,
+    pub preferred_language_required: bool,
+    pub language_options: Vec<String>,
+    pub dynamic_fields: Vec<DynamicTraitField>,
+    pub all_properties_mapped: bool,
+    pub additional_properties_disallowed: bool,
+}
+
+impl SchemaTraitsLayout {
+    fn default_languages() -> Vec<String> {
+        crate::locale::SUPPORTED
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    pub(crate) fn fallback() -> Self {
+        Self {
+            show_first_name: true,
+            show_last_name: true,
+            first_name_required: false,
+            last_name_required: false,
+            show_preferred_language: true,
+            preferred_language_required: false,
+            language_options: Self::default_languages(),
+            dynamic_fields: Vec::new(),
+            all_properties_mapped: false,
+            additional_properties_disallowed: false,
+        }
+    }
+
+    /// Derive the admin form layout from a Kratos identity JSON Schema document.
+    /// Falls back to [`Self::fallback`] when the schema is absent, empty, or does not
+    /// expose a concrete `properties.traits.properties` object.
+    pub(crate) fn from_schema(root: &serde_json::Value) -> Self {
+        let Some(root_props) = root.get("properties").and_then(|p| p.as_object()) else {
+            return Self::fallback();
+        };
+        let Some(traits_raw) = root_props.get("traits") else {
+            return Self::fallback();
+        };
+        let Some(traits_node) = resolve_local_ref(root, traits_raw) else {
+            return Self::fallback();
+        };
+        let Some(props) = traits_node.get("properties").and_then(|p| p.as_object()) else {
+            return Self::fallback();
+        };
+
+        let required: HashSet<&str> = traits_node
+            .get("required")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+
+        let additional_properties_disallowed = traits_node
+            .get("additionalProperties")
+            .and_then(|v| v.as_bool())
+            == Some(false);
+
+        let mut show_first_name = false;
+        let mut show_last_name = false;
+        let mut first_name_required = false;
+        let mut last_name_required = false;
+        let mut name_handled_as_object = false;
+        let mut all_properties_mapped = true;
+
+        if let Some(name_raw) = props.get("name")
+            && let Some(name_node) = resolve_local_ref(root, name_raw)
+            && let Some(name_props) = name_node.get("properties").and_then(|p| p.as_object())
+            && (name_props.contains_key("first") || name_props.contains_key("last"))
+        {
+            name_handled_as_object = true;
+            let name_req_parent = required.contains("name");
+            let name_req_children: HashSet<&str> = name_node
+                .get("required")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .collect();
+            if name_props
+                .get("first")
+                .and_then(|n| resolve_local_ref(root, n))
+                .is_some_and(is_string_scalar_schema)
+            {
+                show_first_name = true;
+                first_name_required = name_req_parent && name_req_children.contains("first");
+            }
+            if name_props
+                .get("last")
+                .and_then(|n| resolve_local_ref(root, n))
+                .is_some_and(is_string_scalar_schema)
+            {
+                show_last_name = true;
+                last_name_required = name_req_parent && name_req_children.contains("last");
+            }
+            if name_props.keys().any(|k| k != "first" && k != "last") {
+                all_properties_mapped = false;
+            }
+        }
+
+        let mut show_preferred_language = false;
+        let mut preferred_language_required = false;
+        let mut language_options = Self::default_languages();
+        if let Some(lang_raw) = props.get("preferred_language")
+            && let Some(lang_node) = resolve_local_ref(root, lang_raw)
+            && is_string_scalar_schema(lang_node)
+        {
+            show_preferred_language = true;
+            preferred_language_required = required.contains("preferred_language");
+            let enum_opts = string_enum_options(lang_node);
+            if !enum_opts.is_empty() {
+                language_options = enum_opts;
+            }
+        }
+
+        let mut dynamic_fields = Vec::new();
+        for (key, prop_raw) in props {
+            if key == "email"
+                || (key == "name" && name_handled_as_object)
+                || (key == "preferred_language" && show_preferred_language)
+            {
+                continue;
+            }
+            let Some(prop_node) = resolve_local_ref(root, prop_raw) else {
+                all_properties_mapped = false;
+                continue;
+            };
+            if !is_string_scalar_schema(prop_node) {
+                all_properties_mapped = false;
+                continue;
+            }
+            let label = prop_node
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(key)
+                .to_string();
+            let input_type = match prop_node.get("format").and_then(|f| f.as_str()) {
+                Some("email") => "email",
+                Some("uri" | "url") => "url",
+                Some("tel") => "tel",
+                _ => "text",
+            };
+            let options = string_enum_options(prop_node);
+            dynamic_fields.push(DynamicTraitField {
+                key: key.clone(),
+                label,
+                required: required.contains(key.as_str()),
+                input_type,
+                options,
+                value: String::new(),
+            });
+        }
+        // Required fields first, then alphabetically by key for deterministic layout.
+        dynamic_fields.sort_by(|a, b| b.required.cmp(&a.required).then_with(|| a.key.cmp(&b.key)));
+
+        Self {
+            show_first_name,
+            show_last_name,
+            first_name_required,
+            last_name_required,
+            show_preferred_language,
+            preferred_language_required,
+            language_options,
+            dynamic_fields,
+            all_properties_mapped,
+            additional_properties_disallowed,
+        }
+    }
+}
+
+/// Resolve local `#/...` JSON Pointer `$ref`s within `root`, bounding depth and refusing
+/// `$id` sub-resource jumps (mirroring `src/ory/profile_schema.rs`).
+fn resolve_local_ref<'a>(
+    root: &'a serde_json::Value,
+    mut node: &'a serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    let mut refs = 0;
+    if !std::ptr::eq(node, root) && node.get("$id").is_some() {
+        return None;
+    }
+    while let Some(reference) = node.get("$ref") {
+        refs += 1;
+        if refs > 16 {
+            return None;
+        }
+        let pointer = reference
+            .as_str()
+            .and_then(|s| s.strip_prefix('#'))
+            .filter(|p| p.starts_with('/') && !p.contains('%'))?;
+        let mut prefix = pointer;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if root.pointer(prefix).is_some_and(|n| n.get("$id").is_some()) {
+                return None;
+            }
+            prefix = parent;
+        }
+        node = root.pointer(pointer)?;
+    }
+    Some(node)
+}
+
+fn string_enum_options(node: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = node.get("enum").and_then(|e| e.as_array()) else {
+        return Vec::new();
+    };
+    if arr.is_empty() || !arr.iter().all(|v| v.is_string()) {
+        return Vec::new();
+    }
+    arr.iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn is_string_scalar_schema(node: &serde_json::Value) -> bool {
+    if !node.is_object() {
+        return false;
+    }
+    match node.get("type") {
+        Some(serde_json::Value::String(t)) => t == "string",
+        Some(serde_json::Value::Array(types)) => {
+            let has_string = types.iter().any(|v| v.as_str() == Some("string"));
+            let only_string_or_null = types
+                .iter()
+                .all(|v| matches!(v.as_str(), Some("string" | "null")));
+            has_string && only_string_or_null
+        }
+        None => !string_enum_options(node).is_empty(),
+        _ => false,
+    }
+}
+
 #[derive(askama::Template)]
 #[template(path = "admin/identity_form.html")]
 struct IdentityFormTemplate {
@@ -108,34 +368,76 @@ struct IdentityFormTemplate {
     error_message: String,
     email: String,
     email_verified: bool,
+    show_first_name: bool,
+    show_last_name: bool,
+    first_name_required: bool,
+    last_name_required: bool,
     first_name: String,
     last_name: String,
+    show_preferred_language: bool,
+    preferred_language_required: bool,
     preferred_language: String,
-    languages: &'static [&'static str],
+    language_options: Vec<String>,
+    dynamic_fields: Vec<DynamicTraitField>,
     show_kratos_fields: bool,
-    schemas: Vec<String>,
+    schema_links: Vec<SchemaSwitchLink>,
     schema_id: String,
+    collapse_extra_json: bool,
     extra_traits_json: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+pub struct IdentityFormQuery {
+    #[serde(default)]
+    schema: Option<String>,
+}
+
+const TRAIT_FIELD_PREFIX: &str = "trait__";
+
+/// Form payload for admin identity create/edit. Deserializes raw key-value pairs so dynamic
+/// Kratos schema fields (`trait__<key>`) work alongside fixed form controls.
+/// Intentionally does not derive `Debug` so submitted passwords cannot appear in logs.
+#[derive(Default)]
 pub struct IdentityFormPayload {
-    #[serde(default)]
     email: String,
-    #[serde(default)]
     email_verified: Option<String>,
-    #[serde(default)]
     first_name: String,
-    #[serde(default)]
     last_name: String,
-    #[serde(default)]
     preferred_language: String,
-    #[serde(default)]
     password: String,
-    #[serde(default)]
     schema_id: String,
-    #[serde(default)]
     extra_traits_json: String,
+    dynamic_traits: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for IdentityFormPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let pairs = Vec::<(String, String)>::deserialize(deserializer)?;
+        let mut payload = Self::default();
+        for (key, value) in pairs {
+            match key.as_str() {
+                "email" => payload.email = value,
+                "email_verified" => payload.email_verified = Some(value),
+                "first_name" => payload.first_name = value,
+                "last_name" => payload.last_name = value,
+                "preferred_language" => payload.preferred_language = value,
+                "password" => payload.password = value,
+                "schema_id" => payload.schema_id = value,
+                "extra_traits_json" => payload.extra_traits_json = value,
+                other => {
+                    if let Some(trait_key) = other.strip_prefix(TRAIT_FIELD_PREFIX)
+                        && !trait_key.is_empty()
+                    {
+                        payload.dynamic_traits.insert(trait_key.to_string(), value);
+                    }
+                }
+            }
+        }
+        Ok(payload)
+    }
 }
 
 const SHOW_KRATOS_FIELDS: bool = cfg!(feature = "identity-ory");
@@ -156,19 +458,29 @@ fn identity_email_verified(identity: &Identity, email: &str) -> bool {
         .is_some_and(|a| a.verified)
 }
 
-/// Split an identity's traits JSON into structured form fields (`email`, `first_name`,
-/// `last_name`, `preferred_language`) plus pretty-printed remaining custom traits JSON.
-/// Values outside the structured controls (such as an unsupported `preferred_language` or
-/// non-string trait) stay in the extra JSON so saving never silently clears them.
-pub(crate) fn split_traits(
+/// Split an identity's traits JSON into structured form fields according to `layout`, plus
+/// dynamic trait values and pretty-printed remaining custom traits JSON.
+/// Values outside the rendered controls (such as unsupported language values, enum values
+/// outside the schema's enum, or non-string traits) stay in `extra_traits_json` so saving
+/// never silently clears them.
+pub(crate) fn split_traits_for_layout(
     traits: Option<&serde_json::Value>,
-) -> (String, String, String, String, String) {
+    layout: &SchemaTraitsLayout,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    BTreeMap<String, String>,
+    String,
+) {
     let Some(serde_json::Value::Object(map)) = traits else {
         return (
             String::new(),
             String::new(),
             String::new(),
             String::new(),
+            BTreeMap::new(),
             String::new(),
         );
     };
@@ -177,25 +489,39 @@ pub(crate) fn split_traits(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let first_opt = map
-        .get("name")
-        .and_then(|n| n.get("first"))
-        .and_then(|v| v.as_str());
-    let last_opt = map
-        .get("name")
-        .and_then(|n| n.get("last"))
-        .and_then(|v| v.as_str());
-    let lang_opt = map
-        .get("preferred_language")
-        .and_then(|v| v.as_str())
-        .filter(|l| crate::locale::SUPPORTED.contains(l));
+    let first_opt = layout
+        .show_first_name
+        .then(|| {
+            map.get("name")
+                .and_then(|n| n.get("first"))
+                .and_then(|v| v.as_str())
+        })
+        .flatten();
+    let last_opt = layout
+        .show_last_name
+        .then(|| {
+            map.get("name")
+                .and_then(|n| n.get("last"))
+                .and_then(|v| v.as_str())
+        })
+        .flatten();
+    let lang_opt = layout
+        .show_preferred_language
+        .then(|| {
+            map.get("preferred_language")
+                .and_then(|v| v.as_str())
+                .filter(|l| layout.language_options.iter().any(|opt| opt == l))
+        })
+        .flatten();
 
     let mut extra = map.clone();
     extra.remove("email");
     if lang_opt.is_some() {
         extra.remove("preferred_language");
     }
-    if let Some(serde_json::Value::Object(name_obj)) = extra.get_mut("name") {
+    if (layout.show_first_name || layout.show_last_name)
+        && let Some(serde_json::Value::Object(name_obj)) = extra.get_mut("name")
+    {
         let extracted_name = first_opt.is_some() || last_opt.is_some();
         if first_opt.is_some() {
             name_obj.remove("first");
@@ -207,6 +533,19 @@ pub(crate) fn split_traits(
             extra.remove("name");
         }
     }
+
+    let mut dynamic_values = BTreeMap::new();
+    for field in &layout.dynamic_fields {
+        if let Some(val) = extra.get(&field.key).and_then(|v| v.as_str()) {
+            let matches_options =
+                field.options.is_empty() || field.options.iter().any(|o| o == val);
+            if matches_options {
+                dynamic_values.insert(field.key.clone(), val.to_string());
+                extra.remove(&field.key);
+            }
+        }
+    }
+
     let extra_json = if extra.is_empty() {
         String::new()
     } else {
@@ -217,8 +556,18 @@ pub(crate) fn split_traits(
         first_opt.unwrap_or("").to_string(),
         last_opt.unwrap_or("").to_string(),
         lang_opt.unwrap_or("").to_string(),
+        dynamic_values,
         extra_json,
     )
+}
+
+/// Split an identity's traits JSON using the default fallback layout.
+pub(crate) fn split_traits(
+    traits: Option<&serde_json::Value>,
+) -> (String, String, String, String, String) {
+    let (email, first, last, lang, _, extra) =
+        split_traits_for_layout(traits, &SchemaTraitsLayout::fallback());
+    (email, first, last, lang, extra)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -227,13 +576,14 @@ pub(crate) enum TraitsMergeError {
     Conflict,
 }
 
-/// Merge structured form inputs with optional Kratos custom traits JSON, rejecting
-/// malformed/non-object JSON or keys that conflict with the structured fields.
-pub(crate) fn merge_traits(
+/// Merge structured form inputs and dynamic schema trait fields with optional Kratos custom
+/// traits JSON, rejecting malformed/non-object JSON or keys that conflict with structured fields.
+pub(crate) fn merge_traits_with_dynamic(
     email: &str,
     first_name: Option<&str>,
     last_name: Option<&str>,
     preferred_language: Option<&str>,
+    dynamic_traits: &BTreeMap<String, String>,
     extra_json: &str,
 ) -> Result<serde_json::Value, TraitsMergeError> {
     let mut map = if extra_json.trim().is_empty() {
@@ -255,6 +605,13 @@ pub(crate) fn merge_traits(
         && existing_lang.as_str() != Some(lang)
     {
         return Err(TraitsMergeError::Conflict);
+    }
+    for (key, value) in dynamic_traits {
+        if let Some(existing) = map.get(key)
+            && existing.as_str() != Some(value.as_str())
+        {
+            return Err(TraitsMergeError::Conflict);
+        }
     }
 
     map.insert(
@@ -300,21 +657,73 @@ pub(crate) fn merge_traits(
         );
     }
 
+    for (key, value) in dynamic_traits {
+        map.insert(key.clone(), serde_json::Value::String(value.clone()));
+    }
+
     Ok(serde_json::Value::Object(map))
 }
 
-async fn available_schemas(state: &AppState) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn merge_traits(
+    email: &str,
+    first_name: Option<&str>,
+    last_name: Option<&str>,
+    preferred_language: Option<&str>,
+    extra_json: &str,
+) -> Result<serde_json::Value, TraitsMergeError> {
+    merge_traits_with_dynamic(
+        email,
+        first_name,
+        last_name,
+        preferred_language,
+        &BTreeMap::new(),
+        extra_json,
+    )
+}
+
+async fn available_schema_docs(state: &AppState) -> Vec<IdentitySchemaDoc> {
+    let fallback = || {
+        vec![IdentitySchemaDoc {
+            id: "default".to_string(),
+            schema: serde_json::Value::Null,
+        }]
+    };
     if !SHOW_KRATOS_FIELDS {
-        return vec!["default".to_string()];
+        return fallback();
     }
-    match state.identity.list_identity_schemas().await {
+    match state.identity.list_identity_schema_documents().await {
         Ok(list) if !list.is_empty() => list,
-        Ok(_) => vec!["default".to_string()],
+        Ok(_) => fallback(),
         Err(e) => {
-            tracing::warn!(error = ?e, "admin: list_identity_schemas failed; falling back to default");
-            vec!["default".to_string()]
+            tracing::warn!(error = ?e, "admin: list_identity_schema_documents failed; falling back to default");
+            fallback()
         }
     }
+}
+
+fn layout_for_schema(docs: &[IdentitySchemaDoc], schema_id: &str) -> SchemaTraitsLayout {
+    if !SHOW_KRATOS_FIELDS {
+        return SchemaTraitsLayout::fallback();
+    }
+    docs.iter()
+        .find(|d| d.id == schema_id)
+        .map(|d| SchemaTraitsLayout::from_schema(&d.schema))
+        .unwrap_or_else(SchemaTraitsLayout::fallback)
+}
+
+fn pick_requested_schema(
+    docs: &[IdentitySchemaDoc],
+    requested: Option<&str>,
+    fallback: &str,
+) -> String {
+    if SHOW_KRATOS_FIELDS
+        && let Some(req) = requested.and_then(trim_non_empty)
+        && docs.iter().any(|d| d.id == req)
+    {
+        return req;
+    }
+    fallback.to_string()
 }
 
 struct IdentityFormState {
@@ -326,8 +735,10 @@ struct IdentityFormState {
     first_name: String,
     last_name: String,
     preferred_language: String,
-    schemas: Vec<String>,
+    schema_ids: Vec<String>,
     schema_id: String,
+    layout: SchemaTraitsLayout,
+    dynamic_values: BTreeMap<String, String>,
     extra_traits_json: String,
 }
 
@@ -337,10 +748,18 @@ impl IdentityFormState {
         is_edit: bool,
         action_url: String,
         cancel_url: String,
-        schemas: Vec<String>,
+        schema_docs: &[IdentitySchemaDoc],
         fallback_schema: String,
     ) -> Self {
         let schema_id = trim_non_empty(&form.schema_id).unwrap_or(fallback_schema);
+        let layout = layout_for_schema(schema_docs, &schema_id);
+        let mut dynamic_values = BTreeMap::new();
+        for field in &layout.dynamic_fields {
+            if let Some(raw) = form.dynamic_traits.get(&field.key) {
+                dynamic_values.insert(field.key.clone(), raw.trim().to_string());
+            }
+        }
+        let schema_ids = schema_docs.iter().map(|d| d.id.clone()).collect();
         Self {
             is_edit,
             action_url,
@@ -350,13 +769,37 @@ impl IdentityFormState {
             first_name: form.first_name.trim().to_string(),
             last_name: form.last_name.trim().to_string(),
             preferred_language: form.preferred_language.trim().to_string(),
-            schemas,
+            schema_ids,
             schema_id,
+            layout,
+            dynamic_values,
             extra_traits_json: form.extra_traits_json.clone(),
         }
     }
 
     fn render_with_error(&self, chrome: PageChrome, error_message: String) -> Response {
+        let dynamic_fields: Vec<DynamicTraitField> = self
+            .layout
+            .dynamic_fields
+            .iter()
+            .map(|f| {
+                let mut f = f.clone();
+                f.value = self.dynamic_values.get(&f.key).cloned().unwrap_or_default();
+                f
+            })
+            .collect();
+        let schema_links: Vec<SchemaSwitchLink> = self
+            .schema_ids
+            .iter()
+            .map(|id| SchemaSwitchLink {
+                href: format!("{}?schema={}", self.action_url, crate::web::urlencode(id)),
+                active: id == &self.schema_id,
+                id: id.clone(),
+            })
+            .collect();
+        let collapse_extra_json = self.layout.all_properties_mapped
+            && self.layout.additional_properties_disallowed
+            && self.extra_traits_json.trim().is_empty();
         render(&IdentityFormTemplate {
             chrome,
             admin_active: AdminSection::Identities,
@@ -366,13 +809,21 @@ impl IdentityFormState {
             error_message,
             email: self.email.clone(),
             email_verified: self.email_verified,
+            show_first_name: self.layout.show_first_name,
+            show_last_name: self.layout.show_last_name,
+            first_name_required: self.layout.first_name_required,
+            last_name_required: self.layout.last_name_required,
             first_name: self.first_name.clone(),
             last_name: self.last_name.clone(),
+            show_preferred_language: self.layout.show_preferred_language,
+            preferred_language_required: self.layout.preferred_language_required,
             preferred_language: self.preferred_language.clone(),
-            languages: crate::locale::SUPPORTED,
+            language_options: self.layout.language_options.clone(),
+            dynamic_fields,
             show_kratos_fields: SHOW_KRATOS_FIELDS,
-            schemas: self.schemas.clone(),
+            schema_links,
             schema_id: self.schema_id.clone(),
+            collapse_extra_json,
             extra_traits_json: self.extra_traits_json.clone(),
         })
     }
@@ -390,14 +841,37 @@ impl IdentityFormState {
         if !SHOW_KRATOS_FIELDS {
             return Ok(serde_json::json!({ "email": self.email }));
         }
-        let first_opt = trim_non_empty(&self.first_name);
-        let last_opt = trim_non_empty(&self.last_name);
-        let lang_opt = trim_non_empty(&self.preferred_language);
-        merge_traits(
+        let first_opt = self
+            .layout
+            .show_first_name
+            .then(|| trim_non_empty(&self.first_name))
+            .flatten();
+        let last_opt = self
+            .layout
+            .show_last_name
+            .then(|| trim_non_empty(&self.last_name))
+            .flatten();
+        let lang_opt = self
+            .layout
+            .show_preferred_language
+            .then(|| trim_non_empty(&self.preferred_language))
+            .flatten();
+        let mut dynamic_non_empty = BTreeMap::new();
+        for field in &self.layout.dynamic_fields {
+            if let Some(val) = self
+                .dynamic_values
+                .get(&field.key)
+                .and_then(|v| trim_non_empty(v))
+            {
+                dynamic_non_empty.insert(field.key.clone(), val);
+            }
+        }
+        merge_traits_with_dynamic(
             &self.email,
             first_opt.as_deref(),
             last_opt.as_deref(),
             lang_opt.as_deref(),
+            &dynamic_non_empty,
             &self.extra_traits_json,
         )
         .map_err(|err| match err {
@@ -411,13 +885,20 @@ impl IdentityFormState {
     }
 }
 
-pub async fn new(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf) -> Response {
+pub async fn new(
+    State(state): State<AppState>,
+    Query(query): Query<IdentityFormQuery>,
+    admin: RequireAdmin,
+    csrf: Csrf,
+) -> Response {
     let RequireAdmin { ctx } = admin;
-    let schemas = available_schemas(&state).await;
-    let schema_id = schemas
+    let schema_docs = available_schema_docs(&state).await;
+    let default_schema = schema_docs
         .first()
-        .cloned()
-        .unwrap_or_else(|| "default".to_string());
+        .map(|d| d.id.as_str())
+        .unwrap_or("default");
+    let schema_id = pick_requested_schema(&schema_docs, query.schema.as_deref(), default_schema);
+    let layout = layout_for_schema(&schema_docs, &schema_id);
     IdentityFormState {
         is_edit: false,
         action_url: "/admin/identities/new".to_string(),
@@ -427,8 +908,10 @@ pub async fn new(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf)
         first_name: String::new(),
         last_name: String::new(),
         preferred_language: String::new(),
-        schemas,
+        schema_ids: schema_docs.into_iter().map(|d| d.id).collect(),
         schema_id,
+        layout,
+        dynamic_values: BTreeMap::new(),
         extra_traits_json: String::new(),
     }
     .render_with_error(ctx.chrome(&csrf), String::new())
@@ -490,17 +973,17 @@ pub async fn create(
     CsrfForm(form): CsrfForm<IdentityFormPayload>,
 ) -> Response {
     let RequireAdmin { ctx } = admin;
-    let schemas = available_schemas(&state).await;
-    let fallback_schema = schemas
+    let schema_docs = available_schema_docs(&state).await;
+    let fallback_schema = schema_docs
         .first()
-        .cloned()
+        .map(|d| d.id.clone())
         .unwrap_or_else(|| "default".to_string());
     let view = IdentityFormState::from_payload(
         &form,
         false,
         "/admin/identities/new".to_string(),
         "/admin/identities".to_string(),
-        schemas,
+        &schema_docs,
         fallback_schema,
     );
     let password = (!form.password.is_empty()).then_some(form.password);
@@ -560,6 +1043,7 @@ pub async fn create(
 pub async fn edit(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<IdentityFormQuery>,
     admin: RequireAdmin,
     csrf: Csrf,
 ) -> Response {
@@ -575,21 +1059,26 @@ pub async fn edit(
             );
         }
     };
-    let (email, first_name, last_name, preferred_language, extra_traits_json) =
-        split_traits(identity.traits.as_ref());
-    let email_verified = identity_email_verified(&identity, &email);
-    let mut schemas = available_schemas(&state).await;
-    let schema_id = if identity.schema_id.is_empty() {
-        schemas
+    let mut schema_docs = available_schema_docs(&state).await;
+    let base_schema = if identity.schema_id.is_empty() {
+        schema_docs
             .first()
-            .cloned()
+            .map(|d| d.id.clone())
             .unwrap_or_else(|| "default".to_string())
     } else {
-        if SHOW_KRATOS_FIELDS && !schemas.contains(&identity.schema_id) {
-            schemas.push(identity.schema_id.clone());
+        if SHOW_KRATOS_FIELDS && !schema_docs.iter().any(|d| d.id == identity.schema_id) {
+            schema_docs.push(IdentitySchemaDoc {
+                id: identity.schema_id.clone(),
+                schema: serde_json::Value::Null,
+            });
         }
         identity.schema_id.clone()
     };
+    let schema_id = pick_requested_schema(&schema_docs, query.schema.as_deref(), &base_schema);
+    let layout = layout_for_schema(&schema_docs, &schema_id);
+    let (email, first_name, last_name, preferred_language, dynamic_values, extra_traits_json) =
+        split_traits_for_layout(identity.traits.as_ref(), &layout);
+    let email_verified = identity_email_verified(&identity, &email);
     let encoded_id = crate::web::urlencode(&id);
     IdentityFormState {
         is_edit: true,
@@ -600,8 +1089,10 @@ pub async fn edit(
         first_name,
         last_name,
         preferred_language,
-        schemas,
+        schema_ids: schema_docs.into_iter().map(|d| d.id).collect(),
         schema_id,
+        layout,
+        dynamic_values,
         extra_traits_json,
     }
     .render_with_error(ctx.chrome(&csrf), String::new())
@@ -630,10 +1121,15 @@ pub async fn update(
     let (current_email, cur_first, cur_last, cur_lang, _) = split_traits(current.traits.as_ref());
     let was_verified = identity_email_verified(&current, &current_email);
 
-    let mut schemas = available_schemas(&state).await;
-    if SHOW_KRATOS_FIELDS && !current.schema_id.is_empty() && !schemas.contains(&current.schema_id)
+    let mut schema_docs = available_schema_docs(&state).await;
+    if SHOW_KRATOS_FIELDS
+        && !current.schema_id.is_empty()
+        && !schema_docs.iter().any(|d| d.id == current.schema_id)
     {
-        schemas.push(current.schema_id.clone());
+        schema_docs.push(IdentitySchemaDoc {
+            id: current.schema_id.clone(),
+            schema: serde_json::Value::Null,
+        });
     }
     let encoded_id = crate::web::urlencode(&id);
     let view = IdentityFormState::from_payload(
@@ -641,7 +1137,7 @@ pub async fn update(
         true,
         format!("/admin/identities/{encoded_id}/edit"),
         format!("/admin/identities/{encoded_id}"),
-        schemas,
+        &schema_docs,
         current.schema_id.clone(),
     );
     let new_password = (!form.password.is_empty()).then_some(form.password);
@@ -2973,6 +3469,185 @@ mod tests {
             "weak password must be rejected before PUT: {log:?}"
         );
     }
+
+    #[tokio::test]
+    async fn kratos_schema_driven_form_hides_disallowed_fields_and_renders_required_traits() {
+        let created_payloads: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let captured = created_payloads.clone();
+        let app = axum::Router::new().fallback(move |req: Request<Body>| {
+            let captured = captured.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 64)
+                    .await
+                    .unwrap_or_default();
+                let identity_path = format!("/admin/identities/{ID}");
+                if method == Method::GET && uri.path() == "/schemas" {
+                    return axum::Json(serde_json::json!([
+                        {
+                            "id": "default",
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "traits": {
+                                        "type": "object",
+                                        "properties": {
+                                            "email": { "type": "string", "format": "email", "title": "E-Mail" },
+                                            "username": { "type": "string", "title": "Username" }
+                                        },
+                                        "required": ["email", "username"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "id": "staff",
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "traits": {
+                                        "type": "object",
+                                        "properties": {
+                                            "email": { "type": "string", "format": "email" },
+                                            "name": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "first": { "type": "string" },
+                                                    "last": { "type": "string" }
+                                                }
+                                            },
+                                            "department": { "type": "string", "title": "Department" }
+                                        },
+                                        "required": ["email"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            }
+                        }
+                    ]))
+                    .into_response();
+                }
+                if method == Method::POST && uri.path() == "/admin/identities" {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                    captured.lock().unwrap().push(body.clone());
+                    return (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({
+                            "id": ID,
+                            "schema_id": body["schema_id"],
+                            "schema_url": "",
+                            "state": "active",
+                            "traits": body["traits"],
+                            "verifiable_addresses": [{
+                                "id": "va-1",
+                                "value": body["traits"]["email"],
+                                "via": "email",
+                                "status": "completed",
+                                "verified": true
+                            }]
+                        })),
+                    )
+                        .into_response();
+                }
+                if method == Method::GET && uri.path() == identity_path {
+                    return axum::Json(serde_json::json!({
+                        "id": ID,
+                        "schema_id": "default",
+                        "schema_url": "",
+                        "state": "active",
+                        "traits": {"email": "liuqingyuan@viae.si", "username": "liuqingyuan"},
+                        "verifiable_addresses": [{
+                            "id": "va-1",
+                            "value": "liuqingyuan@viae.si",
+                            "via": "email",
+                            "status": "completed",
+                            "verified": true
+                        }]
+                    }))
+                    .into_response();
+                }
+                axum::Json(serde_json::json!([])).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec![EMAIL.into()];
+        let db = crate::db::test_pool().await;
+        let identity = crate::ory::test_kratos_backend(&base, &base);
+        let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
+
+        // Default schema renders required username and hides unsupported name/preferred_language.
+        let new_html = get(&state, "/admin/identities/new").await;
+        assert!(new_html.contains("name=\"trait__username\""), "{new_html}");
+        assert!(new_html.contains("Username"), "{new_html}");
+        assert!(!new_html.contains("name=\"first_name\""), "{new_html}");
+        assert!(!new_html.contains("name=\"last_name\""), "{new_html}");
+        assert!(
+            !new_html.contains("name=\"preferred_language\""),
+            "{new_html}"
+        );
+        assert!(new_html.contains("<details"), "{new_html}");
+        assert!(
+            new_html.contains("/admin/identities/new?schema=staff"),
+            "{new_html}"
+        );
+
+        // Switching to ?schema=staff renders name.{first,last} and trait__department instead.
+        let staff_html = get(&state, "/admin/identities/new?schema=staff").await;
+        assert!(staff_html.contains("name=\"first_name\""), "{staff_html}");
+        assert!(staff_html.contains("name=\"last_name\""), "{staff_html}");
+        assert!(
+            staff_html.contains("name=\"trait__department\""),
+            "{staff_html}"
+        );
+        assert!(
+            !staff_html.contains("name=\"trait__username\""),
+            "{staff_html}"
+        );
+
+        // Submitting default schema omits unsupported first_name/preferred_language even if forged.
+        let create_resp = as_admin(
+            &state,
+            Request::post("/admin/identities/new")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={CSRF}&schema_id=default&email=liuqingyuan%40viae.si&email_verified=1&trait__username=liuqingyuan&first_name=Ignored&preferred_language=zh"
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
+        {
+            let payloads = created_payloads.lock().unwrap();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(
+                payloads[0]["traits"],
+                serde_json::json!({
+                    "email": "liuqingyuan@viae.si",
+                    "username": "liuqingyuan"
+                })
+            );
+        }
+
+        // Edit page populates trait__username and keeps disallowed fields hidden.
+        let edit_html = get(&state, &format!("/admin/identities/{ID}/edit")).await;
+        assert!(
+            edit_html.contains("name=\"trait__username\""),
+            "{edit_html}"
+        );
+        assert!(edit_html.contains("value=\"liuqingyuan\""), "{edit_html}");
+        assert!(!edit_html.contains("name=\"first_name\""), "{edit_html}");
+        assert!(
+            !edit_html.contains("name=\"preferred_language\""),
+            "{edit_html}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3078,6 +3753,119 @@ mod traits_tests {
         );
         let round_tripped = merge_traits("ja@example.com", None, None, None, &extra_lang).unwrap();
         assert_eq!(round_tripped["preferred_language"], "ja");
+    }
+
+    #[test]
+    fn schema_layout_adapts_to_custom_ref_flat_name_enum_and_fallback_schemas() {
+        use super::{SchemaTraitsLayout, merge_traits_with_dynamic, split_traits_for_layout};
+        use std::collections::BTreeMap;
+
+        // 1. Custom schema: email + required username, no name / preferred_language.
+        let custom = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "traits": {
+                    "type": "object",
+                    "properties": {
+                        "email": { "type": "string", "format": "email" },
+                        "username": { "type": "string", "title": "Username" }
+                    },
+                    "required": ["email", "username"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let layout = SchemaTraitsLayout::from_schema(&custom);
+        assert!(!layout.show_first_name);
+        assert!(!layout.show_last_name);
+        assert!(!layout.show_preferred_language);
+        assert!(layout.all_properties_mapped);
+        assert!(layout.additional_properties_disallowed);
+        assert_eq!(layout.dynamic_fields.len(), 1);
+        assert_eq!(layout.dynamic_fields[0].key, "username");
+        assert_eq!(layout.dynamic_fields[0].label, "Username");
+        assert!(layout.dynamic_fields[0].required);
+
+        // 2. $ref traits + flat string `name` + enum `role` + complex object `address`.
+        let ref_schema = serde_json::json!({
+            "definitions": {
+                "traits": {
+                    "type": "object",
+                    "properties": {
+                        "email": { "type": "string", "format": "email" },
+                        "name": { "type": "string", "title": "Display Name" },
+                        "role": { "type": "string", "title": "Role", "enum": ["member", "editor"] },
+                        "website": { "type": "string", "format": "uri" },
+                        "address": { "type": "object", "properties": { "city": { "type": "string" } } }
+                    },
+                    "required": ["email", "role"],
+                    "additionalProperties": false
+                }
+            },
+            "properties": {
+                "traits": { "$ref": "#/definitions/traits" }
+            }
+        });
+        let ref_layout = SchemaTraitsLayout::from_schema(&ref_schema);
+        assert!(!ref_layout.show_first_name);
+        assert!(!ref_layout.show_last_name);
+        assert!(!ref_layout.all_properties_mapped);
+        let keys: Vec<&str> = ref_layout
+            .dynamic_fields
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect();
+        // Required `role` comes first, then optional `name` and `website`.
+        assert_eq!(keys, vec!["role", "name", "website"]);
+        assert_eq!(
+            ref_layout.dynamic_fields[0].options,
+            vec!["member", "editor"]
+        );
+        assert_eq!(ref_layout.dynamic_fields[2].input_type, "url");
+
+        let traits_val = serde_json::json!({
+            "email": "a@example.com",
+            "name": "Alice",
+            "role": "editor",
+            "address": { "city": "Tokyo" }
+        });
+        let (email, f, l, lang, dyn_vals, extra) =
+            split_traits_for_layout(Some(&traits_val), &ref_layout);
+        assert_eq!(email, "a@example.com");
+        assert!(f.is_empty() && l.is_empty() && lang.is_empty());
+        assert_eq!(dyn_vals.get("name").map(String::as_str), Some("Alice"));
+        assert_eq!(dyn_vals.get("role").map(String::as_str), Some("editor"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&extra).unwrap(),
+            serde_json::json!({ "address": { "city": "Tokyo" } })
+        );
+
+        let merged =
+            merge_traits_with_dynamic("a@example.com", None, None, None, &dyn_vals, &extra)
+                .unwrap();
+        assert_eq!(merged, traits_val);
+
+        // Dynamic field conflicting with extra_traits_json returns Conflict.
+        let mut conflict_dyn = BTreeMap::new();
+        conflict_dyn.insert("role".to_string(), "member".to_string());
+        assert_eq!(
+            merge_traits_with_dynamic(
+                "a@example.com",
+                None,
+                None,
+                None,
+                &conflict_dyn,
+                r#"{"role":"editor"}"#
+            ),
+            Err(TraitsMergeError::Conflict)
+        );
+
+        // 3. Empty/unparseable schema falls back to showing standard fields + open extra JSON.
+        let fallback = SchemaTraitsLayout::from_schema(&serde_json::json!({}));
+        assert!(fallback.show_first_name && fallback.show_last_name);
+        assert!(fallback.show_preferred_language);
+        assert!(fallback.dynamic_fields.is_empty());
+        assert!(!fallback.all_properties_mapped);
     }
 
     #[test]

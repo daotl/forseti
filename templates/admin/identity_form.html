@@ -35,9 +35,23 @@
           action="{{ action_url }}"
           class="flex flex-col gap-stack-md">
       <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+      {% if show_kratos_fields %}
+        <input type="hidden" name="schema_id" value="{{ schema_id }}">
+        {% if schema_links.len() > 1 %}
+          <div class="flex flex-col gap-stack-xs">
+            <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-schema") }}</span>
+            <div class="flex flex-wrap gap-2">
+              {% for link in schema_links %}
+                <a href="{{ link.href }}"
+                   class="font-label-md text-label-md px-3 py-1.5 rounded-lg border transition-colors {% if link.active %}bg-primary text-on-primary border-primary font-bold{% else %}bg-surface-container-lowest text-on-surface border-outline-variant hover:bg-surface-container-high{% endif %}">{{ link.id }}</a>
+              {% endfor %}
+            </div>
+          </div>
+        {% endif %}
+      {% endif %}
 
       <label class="flex flex-col gap-stack-xs">
-        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-email") }}</span>
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-email") }} <span class="text-error">*</span></span>
         <input type="email"
                name="email"
                value="{{ email }}"
@@ -58,34 +72,67 @@
         <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-identity-field-email-verified-hint") }}</span>
       </label>
 
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-stack-md">
+      {% for field in dynamic_fields %}
         <label class="flex flex-col gap-stack-xs">
-          <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-first-name") }}</span>
-          <input type="text"
-                 name="first_name"
-                 value="{{ first_name }}"
-                 class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+          <span class="font-label-md text-label-md text-on-surface">{{ field.label }}{% if field.required %} <span class="text-error">*</span>{% endif %}</span>
+          {% if !field.options.is_empty() %}
+            <select name="trait__{{ field.key }}"
+                    {% if field.required %}required{% endif %}
+                    class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+              <option value="" {% if field.value.is_empty() %}selected{% endif %}>{{ chrome.t("admin-identity-language-unset") }}</option>
+              {% for opt in field.options %}
+                <option value="{{ opt }}" {% if field.value == *opt %}selected{% endif %}>{{ opt }}</option>
+              {% endfor %}
+            </select>
+          {% else %}
+            <input type="{{ field.input_type }}"
+                   name="trait__{{ field.key }}"
+                   value="{{ field.value }}"
+                   {% if field.required %}required{% endif %}
+                   class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+          {% endif %}
         </label>
+      {% endfor %}
 
+      {% if show_first_name || show_last_name %}
+        <div class="grid grid-cols-1 {% if show_first_name && show_last_name %}sm:grid-cols-2{% endif %} gap-stack-md">
+          {% if show_first_name %}
+            <label class="flex flex-col gap-stack-xs">
+              <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-first-name") }}{% if first_name_required %} <span class="text-error">*</span>{% endif %}</span>
+              <input type="text"
+                     name="first_name"
+                     value="{{ first_name }}"
+                     {% if first_name_required %}required{% endif %}
+                     class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+            </label>
+          {% endif %}
+
+          {% if show_last_name %}
+            <label class="flex flex-col gap-stack-xs">
+              <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-last-name") }}{% if last_name_required %} <span class="text-error">*</span>{% endif %}</span>
+              <input type="text"
+                     name="last_name"
+                     value="{{ last_name }}"
+                     {% if last_name_required %}required{% endif %}
+                     class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+            </label>
+          {% endif %}
+        </div>
+      {% endif %}
+
+      {% if show_preferred_language %}
         <label class="flex flex-col gap-stack-xs">
-          <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-last-name") }}</span>
-          <input type="text"
-                 name="last_name"
-                 value="{{ last_name }}"
-                 class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+          <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-language") }}{% if preferred_language_required %} <span class="text-error">*</span>{% endif %}</span>
+          <select name="preferred_language"
+                  {% if preferred_language_required %}required{% endif %}
+                  class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+            <option value="" {% if preferred_language.is_empty() %}selected{% endif %}>{{ chrome.t("admin-identity-language-unset") }}</option>
+            {% for lang in language_options %}
+              <option value="{{ lang }}" {% if preferred_language == *lang %}selected{% endif %}>{{ lang }}</option>
+            {% endfor %}
+          </select>
         </label>
-      </div>
-
-      <label class="flex flex-col gap-stack-xs">
-        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-language") }}</span>
-        <select name="preferred_language"
-                class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
-          <option value="" {% if preferred_language.is_empty() %}selected{% endif %}>{{ chrome.t("admin-identity-language-unset") }}</option>
-          {% for lang in languages %}
-            <option value="{{ lang }}" {% if preferred_language == *lang %}selected{% endif %}>{{ lang }}</option>
-          {% endfor %}
-        </select>
-      </label>
+      {% endif %}
 
       <label class="flex flex-col gap-stack-xs">
         <span class="font-label-md text-label-md text-on-surface">
@@ -110,28 +157,27 @@
       </label>
 
       {% if show_kratos_fields %}
-        {% if schemas.len() > 1 %}
-          <label class="flex flex-col gap-stack-xs">
-            <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-schema") }}</span>
-            <select name="schema_id"
-                    class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
-              {% for s in schemas %}
-                <option value="{{ s }}" {% if schema_id == *s %}selected{% endif %}>{{ s }}</option>
-              {% endfor %}
-            </select>
-          </label>
+        {% if collapse_extra_json %}
+          <details class="border border-outline-variant rounded-lg p-3">
+            <summary class="font-label-md text-label-md text-on-surface-variant cursor-pointer select-none">{{ chrome.t("admin-identity-field-extra-traits") }}</summary>
+            <div class="flex flex-col gap-stack-xs mt-stack-sm">
+              <textarea name="extra_traits_json"
+                        rows="5"
+                        placeholder='{"username": "alice"}'
+                        class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">{{ extra_traits_json }}</textarea>
+              <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-identity-field-extra-traits-hint") }}</span>
+            </div>
+          </details>
         {% else %}
-          <input type="hidden" name="schema_id" value="{{ schema_id }}">
+          <label class="flex flex-col gap-stack-xs">
+            <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-extra-traits") }}</span>
+            <textarea name="extra_traits_json"
+                      rows="6"
+                      placeholder='{"username": "alice"}'
+                      class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">{{ extra_traits_json }}</textarea>
+            <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-identity-field-extra-traits-hint") }}</span>
+          </label>
         {% endif %}
-
-        <label class="flex flex-col gap-stack-xs">
-          <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-identity-field-extra-traits") }}</span>
-          <textarea name="extra_traits_json"
-                    rows="6"
-                    placeholder='{"username": "alice"}'
-                    class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">{{ extra_traits_json }}</textarea>
-          <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-identity-field-extra-traits-hint") }}</span>
-        </label>
       {% endif %}
 
       <div class="flex items-center gap-stack-md mt-stack-sm">

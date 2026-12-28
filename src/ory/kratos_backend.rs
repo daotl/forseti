@@ -327,6 +327,12 @@ impl IdentityBackend for KratosBackend {
         kratos::list_identity_schemas(&self.clients).await
     }
 
+    async fn list_identity_schema_documents(
+        &self,
+    ) -> Result<Vec<crate::backend::identity::IdentitySchemaDoc>> {
+        kratos::list_identity_schema_documents(&self.clients).await
+    }
+
     async fn courier_backlog(&self, status: CourierStatus, page_size: i64) -> Result<u64> {
         kratos::courier_backlog(&self.clients, status, page_size).await
     }

@@ -1344,6 +1344,21 @@ pub async fn list_identity_schemas(clients: &KratosClients) -> Result<Vec<String
         .collect())
 }
 
+/// List every identity schema registered with Kratos together with its JSON Schema
+/// document so admin create/edit forms can match the schema's declared traits.
+pub async fn list_identity_schema_documents(
+    clients: &KratosClients,
+) -> Result<Vec<crate::backend::identity::IdentitySchemaDoc>> {
+    Ok(schema_documents(&clients.kratos_admin)
+        .await?
+        .into_iter()
+        .map(|s| crate::backend::identity::IdentitySchemaDoc {
+            id: s.id,
+            schema: s.schema,
+        })
+        .collect())
+}
+
 /// Extract the pagination cursor, never the destination, from an Ory Link header.
 /// Kratos can return relative links and includes both legacy and token cursors.
 fn next_page_query(headers: &reqwest::header::HeaderMap) -> Result<Option<(&'static str, String)>> {

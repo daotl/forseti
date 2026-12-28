@@ -121,6 +121,12 @@ pub struct Credential {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct IdentitySchemaDoc {
+    pub id: String,
+    pub schema: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Identity {
     pub id: String,
     pub schema_id: String,
