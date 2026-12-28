@@ -1032,7 +1032,7 @@ pub async fn admin_update_identity(
             } else {
                 "pending"
             };
-            let patch = vec![
+            let mut patch = vec![
                 wire::JsonPatchOp {
                     op: "replace",
                     path: format!("/verifiable_addresses/{idx}/verified"),
@@ -1044,6 +1044,26 @@ pub async fn admin_update_identity(
                     value: Some(serde_json::Value::String(status.to_string())),
                 },
             ];
+            if input.email_verified && !was_verified {
+                match &updated.metadata_admin {
+                    None | Some(None) => patch.push(wire::JsonPatchOp {
+                        op: "add",
+                        path: "/metadata_admin".to_string(),
+                        value: Some(serde_json::json!({
+                            crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED: true
+                        })),
+                    }),
+                    Some(Some(serde_json::Value::Object(_))) => patch.push(wire::JsonPatchOp {
+                        op: "add",
+                        path: format!(
+                            "/metadata_admin/{}",
+                            crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED
+                        ),
+                        value: Some(serde_json::Value::Bool(true)),
+                    }),
+                    _ => {}
+                }
+            }
             let patch_req = clients
                 .kratos_admin
                 .request(Method::PATCH, &identity_path(id))

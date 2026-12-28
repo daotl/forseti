@@ -81,7 +81,7 @@ The native settings live under `[identity]`; see [`[identity]` configuration](#i
 
 ### `[identity]` configuration
 
-Keys only the native build reads. The Ory build parses and ignores them, and logs `[identity].<key> has no effect on this build` at boot for each one that differs from its default; the native build ignores `[kratos]` and `[audit].webhook_token` without a warning. A value of the wrong type, or an unknown key or value in an `[[identity.oidc_providers]]` or `[[identity.hooks]]` table, fails the load on either build. `unverified_ttl_days` and `privileged_session_minutes`, which both builds read, are in the [operator guide](./operator-guide.md#identity-configuration).
+Keys under `[identity]` read by the native build (plus `password_min_length` and `password_breach_check`, which both builds also apply to Tier-1 admin password writes). For native-only keys, the Ory build parses and ignores them and logs `[identity].<key> has no effect on this build` at boot when they differ from their defaults; the native build ignores `[kratos]` and `[audit].webhook_token` without a warning. A value of the wrong type, or an unknown key or value in an `[[identity.oidc_providers]]` or `[[identity.hooks]]` table, fails the load on either build. `unverified_ttl_days`, `privileged_session_minutes`, `password_min_length`, and `password_breach_check` are also summarized in the [operator guide](./operator-guide.md#identity-configuration).
 
 ```toml
 [identity]

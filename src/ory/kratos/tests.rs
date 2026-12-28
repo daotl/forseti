@@ -2471,7 +2471,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     );
     seen[2].assert("PATCH", "/adm/admin/identities/i1", None);
     seen[2].assert_json(
-        r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"}]"#,
+        r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"},{"op":"add","path":"/metadata_admin/forseti_ever_verified","value":true}]"#,
     );
     // Call 2: GET, PUT with credentials (no pre-PUT revoke), DELETE sessions BEFORE PATCH
     seen[3].assert("GET", "/adm/admin/identities/i1", None);
@@ -2535,6 +2535,24 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         "verifiable_addresses": [{"id": "va-2", "value": "renamed@example.com", "verified": false, "via": "email", "status": "pending"}]
     }"#;
 
+    let unverified_no_meta = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "traits": {"email": "a@example.com"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": false, "via": "email", "status": "pending"}]
+    }"#;
+    let verified_with_new_meta = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "metadata_admin": {"forseti_ever_verified": true},
+        "traits": {"email": "a@example.com"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": true, "via": "email", "status": "completed"}]
+    }"#;
+
     let stub = Stub::new(vec![
         // Case 1: rejected PUT (400) with new_password must NOT revoke sessions
         ok(verified_current),
@@ -2560,6 +2578,10 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         ok(verified_current),
         ok(after_put_renamed_unverified),
         reply(500, "{}"),
+        // Case 7: verifying a never-verified identity with absent metadata_admin creates /metadata_admin with forseti_ever_verified = true atomically in PATCH
+        ok(unverified_no_meta),
+        ok(unverified_no_meta),
+        ok(verified_with_new_meta),
     ])
     .await;
     let c = &stub.clients;
@@ -2609,7 +2631,7 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         email_verified: true,
         traits: serde_json::json!({"email": "renamed@example.com"}),
         new_password: None,
-        ..with_pw
+        ..with_pw.clone()
     };
     let renamed = admin_update_identity(c, "i1", &rename_verified)
         .await
@@ -2619,6 +2641,15 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         renamed.identity.was_ever_verified(),
         "established identity must remain ever_verified even when follow-up verification PATCH fails"
     );
+
+    let first_verify = AdminUpdateIdentity {
+        email_verified: true,
+        new_password: None,
+        ..with_pw
+    };
+    let verified_first = admin_update_identity(c, "i1", &first_verify).await.unwrap();
+    assert!(!verified_first.verification_update_failed);
+    assert!(verified_first.identity.was_ever_verified());
 
     let seen = stub.seen();
     // Cases 1 & 2: only GET + PUT each, zero DELETE /sessions
@@ -2647,4 +2678,11 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         r#"{"metadata_admin":{"forgejo_aud":"u:1","forseti_ever_verified":true},"schema_id":"default","state":"active","traits":{"email":"renamed@example.com"}}"#,
     );
     seen[14].assert("PATCH", "/adm/admin/identities/i1", None);
+    // Case 7: GET, PUT (no metadata_admin stamped yet), PATCH creates /metadata_admin with forseti_ever_verified = true
+    seen[15].assert("GET", "/adm/admin/identities/i1", None);
+    seen[16].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[17].assert("PATCH", "/adm/admin/identities/i1", None);
+    seen[17].assert_json(
+        r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"},{"op":"add","path":"/metadata_admin","value":{"forseti_ever_verified":true}}]"#,
+    );
 }

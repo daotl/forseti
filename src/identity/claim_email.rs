@@ -162,6 +162,7 @@ async fn claim_post(
             let reveal = SecretReveal::ClaimEmailCode {
                 code: code.clone(),
                 identity_id: target.id.clone(),
+                email: email.clone(),
             };
             match flash::store_secret_reveal(&state.db, state.cfg.flash.reveal_ttl_seconds, reveal)
                 .await
@@ -234,6 +235,7 @@ async fn decoy_token_with_write(state: &AppState) -> String {
     let reveal = SecretReveal::ClaimEmailCode {
         code: short_code::generate(),
         identity_id: String::new(),
+        email: String::new(),
     };
     let _ = flash::store_secret_reveal(&state.db, state.cfg.flash.reveal_ttl_seconds, reveal).await;
     decoy_token()
@@ -306,10 +308,12 @@ async fn confirm_post(
         MAX_CLAIM_CODE_ATTEMPTS,
     )
     .await;
-    let (expected_code, target_identity) = match attempt {
-        Ok(ClaimAttempt::Payload(SecretReveal::ClaimEmailCode { code, identity_id })) => {
-            (code, identity_id)
-        }
+    let (expected_code, target_identity, claimed_email) = match attempt {
+        Ok(ClaimAttempt::Payload(SecretReveal::ClaimEmailCode {
+            code,
+            identity_id,
+            email,
+        })) => (code, identity_id, email),
         Ok(ClaimAttempt::Exhausted) => {
             return render_claim_confirm_error(
                 &state,
@@ -360,7 +364,7 @@ async fn confirm_post(
         .admin_get_identity_optional(&target_identity)
         .await;
     let lookup_error = lookup.as_ref().err().map(|e| format!("{e:#}"));
-    let target_email = match claim_gate(lookup, |e| state.cfg.admin.is_admin(e)) {
+    let target_email = match claim_gate(lookup, &claimed_email, |e| state.cfg.admin.is_admin(e)) {
         ClaimGate::Unavailable => {
             tracing::error!(
                 target_identity = %target_identity,
@@ -480,6 +484,7 @@ enum ClaimGate {
 
 fn claim_gate(
     lookup: anyhow::Result<Option<Identity>>,
+    expected_email: &str,
     is_admin: impl Fn(&str) -> bool,
 ) -> ClaimGate {
     let identity = match lookup {
@@ -493,7 +498,12 @@ fn claim_gate(
         .and_then(|t| t.get("email").and_then(|v| v.as_str()))
         .unwrap_or_default()
         .to_string();
-    if identity.was_ever_verified() || identity.is_admin_provisioned() || is_admin(&email) {
+    let expected = expected_email.trim().to_lowercase();
+    if identity.was_ever_verified()
+        || identity.is_admin_provisioned()
+        || is_admin(&email)
+        || (!expected.is_empty() && email.trim().to_lowercase() != expected)
+    {
         ClaimGate::Refuse
     } else {
         ClaimGate::Proceed { email }
@@ -575,6 +585,7 @@ mod tests {
         let reveal = SecretReveal::ClaimEmailCode {
             code: "123456".to_string(),
             identity_id: "id".to_string(),
+            email: "user@example.com".to_string(),
         };
         let token = flash::store_secret_reveal(&db, 60, reveal).await.unwrap();
         let (a, b) = tokio::join!(take_claim(&db, &token), take_claim(&db, &token));
@@ -594,20 +605,31 @@ mod tests {
     #[test]
     fn lookup_error_is_unavailable() {
         assert_eq!(
-            claim_gate(Err(anyhow::anyhow!("kratos down")), admin),
+            claim_gate(
+                Err(anyhow::anyhow!("kratos down")),
+                "user@example.com",
+                admin
+            ),
             ClaimGate::Unavailable
         );
     }
 
     #[test]
     fn missing_identity_is_gone() {
-        assert_eq!(claim_gate(Ok(None), admin), ClaimGate::Gone);
+        assert_eq!(
+            claim_gate(Ok(None), "user@example.com", admin),
+            ClaimGate::Gone
+        );
     }
 
     #[test]
     fn verified_address_is_refused() {
         assert_eq!(
-            claim_gate(Ok(Some(identity("user@example.com", true))), admin),
+            claim_gate(
+                Ok(Some(identity("user@example.com", true))),
+                "user@example.com",
+                admin
+            ),
             ClaimGate::Refuse
         );
     }
@@ -615,7 +637,11 @@ mod tests {
     #[test]
     fn admin_email_is_refused() {
         assert_eq!(
-            claim_gate(Ok(Some(identity("admin@example.com", false))), admin),
+            claim_gate(
+                Ok(Some(identity("admin@example.com", false))),
+                "admin@example.com",
+                admin
+            ),
             ClaimGate::Refuse
         );
     }
@@ -623,7 +649,11 @@ mod tests {
     #[test]
     fn unverified_non_admin_proceeds_with_trait_email() {
         assert_eq!(
-            claim_gate(Ok(Some(identity("user@example.com", false))), admin),
+            claim_gate(
+                Ok(Some(identity("user@example.com", false))),
+                "user@example.com",
+                admin
+            ),
             ClaimGate::Proceed {
                 email: "user@example.com".to_string()
             }
@@ -631,22 +661,43 @@ mod tests {
     }
 
     #[test]
+    fn renamed_identity_email_is_refused() {
+        assert_eq!(
+            claim_gate(
+                Ok(Some(identity("new@example.com", false))),
+                "old@example.com",
+                admin
+            ),
+            ClaimGate::Refuse
+        );
+    }
+
+    #[test]
     fn ever_verified_or_admin_provisioned_identity_is_refused() {
         let mut native_prev = identity("user@example.com", false);
         native_prev.ever_verified = Some(true);
-        assert_eq!(claim_gate(Ok(Some(native_prev)), admin), ClaimGate::Refuse);
+        assert_eq!(
+            claim_gate(Ok(Some(native_prev)), "user@example.com", admin),
+            ClaimGate::Refuse
+        );
 
         let mut kratos_prev = identity("user@example.com", false);
         kratos_prev.metadata_admin = Some(serde_json::json!({
             crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED: true
         }));
-        assert_eq!(claim_gate(Ok(Some(kratos_prev)), admin), ClaimGate::Refuse);
+        assert_eq!(
+            claim_gate(Ok(Some(kratos_prev)), "user@example.com", admin),
+            ClaimGate::Refuse
+        );
 
         let mut admin_prov = identity("user@example.com", false);
         admin_prov.metadata_admin = Some(serde_json::json!({
             crate::backend::identity::METADATA_ADMIN_PROVISIONED: true
         }));
-        assert_eq!(claim_gate(Ok(Some(admin_prov)), admin), ClaimGate::Refuse);
+        assert_eq!(
+            claim_gate(Ok(Some(admin_prov)), "user@example.com", admin),
+            ClaimGate::Refuse
+        );
     }
 }
 
@@ -749,6 +800,7 @@ mod registration_closed_tests {
         let reveal = SecretReveal::ClaimEmailCode {
             code: "ABCDEFGH".into(),
             identity_id: identity.id,
+            email: "old@x.test".into(),
         };
         let token = store_secret_reveal(&db, 60, reveal).await.unwrap();
         reveals::age(&db, &token, 5 * 60).await;
@@ -796,6 +848,7 @@ mod registration_closed_tests {
         let reveal = SecretReveal::ClaimEmailCode {
             code: "ABCDEFGH".into(),
             identity_id: identity.id.clone(),
+            email: "est@x.test".into(),
         };
         let token = store_secret_reveal(&db, 60, reveal).await.unwrap();
         let answer = send(
@@ -812,6 +865,74 @@ mod registration_closed_tests {
                 .unwrap()
                 .is_some(),
             "established account must survive /claim-email"
+        );
+
+        // Renaming an unverified self-registered identity invalidates a claim code minted for its old address.
+        let unverified = backend
+            .admin_create_identity_verified("default", "rename-old@x.test", "R", "S")
+            .await
+            .unwrap()
+            .expect("the address is free");
+        async {
+            let id = unverified.id.clone();
+            Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                use crate::schema::identities;
+                use diesel::prelude::*;
+                diesel::update(identities::table.find(id))
+                    .set((
+                        identities::email_verified_at.eq(Option::<String>::None),
+                        identities::first_verified_at.eq(Option::<String>::None),
+                    ))
+                    .execute(c)
+            })?)
+        }
+        .await
+        .unwrap();
+        let old_token = store_secret_reveal(
+            &db,
+            60,
+            SecretReveal::ClaimEmailCode {
+                code: "ABCDEFGH".into(),
+                identity_id: unverified.id.clone(),
+                email: "rename-old@x.test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        backend
+            .admin_update_identity(
+                &unverified.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "rename-new@x.test".into(),
+                    email_verified: false,
+                    first_name: Some("R".into()),
+                    last_name: Some("S".into()),
+                    preferred_language: None,
+                    traits: serde_json::json!({ "email": "rename-new@x.test" }),
+                    new_password: None,
+                },
+            )
+            .await
+            .unwrap();
+        let renamed_answer = send(
+            &app_on(db.clone(), true),
+            Request::post("/claim-email/confirm"),
+            &format!("_csrf=tok&token={old_token}&code=ABCD-EFGH"),
+        )
+        .await;
+        assert_eq!(
+            renamed_answer,
+            (StatusCode::OK, None),
+            "stale code for old address must not delete or disclose renamed address"
+        );
+        assert!(
+            backend
+                .admin_get_identity_optional(&unverified.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "renamed account must survive stale claim code"
         );
     }
 
