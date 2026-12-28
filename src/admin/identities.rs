@@ -203,7 +203,14 @@ impl SchemaTraitsLayout {
             && (name_props.contains_key("first") || name_props.contains_key("last"))
         {
             name_handled_as_object = true;
-            let name_req_parent = required.contains("name");
+            let name_allows_non_object = matches!(
+                name_node.get("type"),
+                Some(serde_json::Value::Array(types))
+                    if types.iter().any(|v| v.as_str() != Some("object"))
+            );
+            let name_req_parent = required.contains("name")
+                && !is_nullable_schema(name_node)
+                && !name_allows_non_object;
             let name_req_children: HashSet<&str> = name_node
                 .get("required")
                 .and_then(|r| r.as_array())
@@ -823,11 +830,15 @@ impl IdentityFormState {
         // otherwise browser validation blocks submission while filling the control triggers
         // `TraitsMergeError::Conflict`.
         let extra_obj = extra_traits_object(&self.extra_traits_json);
-        let first_name_required =
-            self.layout.first_name_required && !extra_name_supplies(extra_obj.as_ref(), "first");
-        let last_name_required =
-            self.layout.last_name_required && !extra_name_supplies(extra_obj.as_ref(), "last");
+        let extra_unparsed = !self.extra_traits_json.trim().is_empty() && extra_obj.is_none();
+        let first_name_required = self.layout.first_name_required
+            && !extra_unparsed
+            && !extra_name_supplies(extra_obj.as_ref(), "first");
+        let last_name_required = self.layout.last_name_required
+            && !extra_unparsed
+            && !extra_name_supplies(extra_obj.as_ref(), "last");
         let preferred_language_required = self.layout.preferred_language_required
+            && !extra_unparsed
             && !extra_obj
                 .as_ref()
                 .is_some_and(|m| m.contains_key("preferred_language"));
@@ -837,7 +848,7 @@ impl IdentityFormState {
             .iter()
             .map(|f| {
                 let mut f = f.clone();
-                if extra_obj.as_ref().is_some_and(|m| m.contains_key(&f.key)) {
+                if extra_unparsed || extra_obj.as_ref().is_some_and(|m| m.contains_key(&f.key)) {
                     f.required = false;
                 }
                 f.value = self.dynamic_values.get(&f.key).cloned().unwrap_or_default();
@@ -4037,6 +4048,36 @@ mod tests {
             );
         }
 
+        // Submitting malformed extra_traits_json must NOT re-enable HTML `required` on the
+        // re-rendered controls (otherwise fixing the JSON typo deadlocks browser validation).
+        let malformed_resp = as_admin(
+            &state,
+            Request::post(format!("/admin/identities/{ID}/edit"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={CSRF}&schema_id=default&email=a%40b.test&email_verified=1&preferred_language=&trait__role=&trait__nickname=&extra_traits_json=%7Bbroken"
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(malformed_resp.status(), StatusCode::OK);
+        let malformed_html = text(malformed_resp).await;
+        for control_marker in [
+            "name=\"preferred_language\"",
+            "name=\"trait__role\"",
+            "name=\"trait__nickname\"",
+        ] {
+            let start = malformed_html
+                .find(control_marker)
+                .unwrap_or_else(|| panic!("missing {control_marker} in {malformed_html}"));
+            let tag_end = malformed_html[start..].find('>').unwrap();
+            let tag_tail = &malformed_html[start..start + tag_end];
+            assert!(
+                !tag_tail.contains("required"),
+                "{control_marker} must not become HTML required after malformed extra_traits_json: {tag_tail}"
+            );
+        }
+
         // Submitting without filling the empty controls preserves all three traits via extra_traits_json.
         let extra_json = r#"{"preferred_language":"ja","role":"legacy","nickname":null}"#;
         let resp = as_admin(
@@ -4358,6 +4399,34 @@ mod traits_tests {
         assert!(nullable_layout.show_first_name && !nullable_layout.first_name_required);
         assert!(
             nullable_layout.show_preferred_language && !nullable_layout.preferred_language_required
+        );
+
+        // 7. Nullable parent `name` object (`["object", "null"]`) does not mark `first`/`last` HTML required.
+        let nullable_parent_name = serde_json::json!({
+            "properties": {
+                "traits": {
+                    "type": "object",
+                    "properties": {
+                        "email": { "type": "string", "format": "email" },
+                        "name": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "first": { "type": "string" },
+                                "last": { "type": "string" }
+                            },
+                            "required": ["first", "last"]
+                        }
+                    },
+                    "required": ["email", "name"]
+                }
+            }
+        });
+        let nullable_parent_layout = SchemaTraitsLayout::from_schema(&nullable_parent_name);
+        assert!(
+            nullable_parent_layout.show_first_name && !nullable_parent_layout.first_name_required
+        );
+        assert!(
+            nullable_parent_layout.show_last_name && !nullable_parent_layout.last_name_required
         );
         assert_eq!(nullable_layout.dynamic_fields.len(), 1);
         assert_eq!(nullable_layout.dynamic_fields[0].key, "nickname");
