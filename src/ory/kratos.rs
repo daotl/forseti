@@ -14,13 +14,13 @@ use reqwest::header::COOKIE;
 use super::kratos_wire as wire;
 use super::*;
 
+use crate::backend::identity::credential_enrolled;
 use crate::backend::identity::{
     AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity, AdminUpdateOutcome,
     CourierStatus, Credential, FlowFetch, FlowKind, Identity, IdentityState, PasswordRemoved,
     PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
 };
 use crate::flow_view::Flow;
-use crate::settings::linked_providers::credential_enrolled;
 use crate::web::urlencode;
 
 fn sessions(batch: Vec<wire::Session>) -> Vec<Session> {
@@ -612,34 +612,35 @@ pub async fn admin_list_identities_by_ids(
         .map_err(|e| anyhow::anyhow!("kratos admin list_identities by ids failed: {e}"))
 }
 
-const FULL_CREDENTIAL_TYPES: &[&str] = &["password", "totp", "webauthn", "lookup_secret", "oidc"];
+const FULL_CREDENTIAL_TYPES: &[&str] = &[
+    "password",
+    "totp",
+    "webauthn",
+    "lookup_secret",
+    "oidc",
+    "passkey",
+];
 
 /// The second-factor credential types `creds` holds, in reset order. A `webauthn` credential
 /// counts only with a key that is not passwordless; Kratos seeds an empty one on password
-/// identities. Needs the `webauthn` config.
+/// identities. When `totp` or `lookup_secret` carries an explicit `config` (as in
+/// `FULL_CREDENTIAL_TYPES` fetches), empty placeholders (e.g. `recovery_codes: []` or `{}`)
+/// are excluded so they never trigger AAL2 lockouts; when `config` is absent (as in
+/// `admin_reset_second_factors`, which fetches only `webauthn` configs), key presence counts.
 fn second_factor_types(creds: Option<&HashMap<String, Credential>>) -> Vec<&'static str> {
     let Some(creds) = creds else {
         return Vec::new();
     };
-    let security_key = |c: &Credential| {
-        c.config
-            .as_ref()
-            .and_then(|cfg| cfg.get("credentials"))
-            .and_then(|v| v.as_array())
-            .is_some_and(|keys| {
-                keys.iter().any(|k| {
-                    !k.get("is_passwordless")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                })
-            })
-    };
     ["totp", "lookup_secret", "webauthn"]
         .into_iter()
         .filter(|kind| {
-            creds
-                .get(*kind)
-                .is_some_and(|c| *kind != "webauthn" || security_key(c))
+            creds.get(*kind).is_some_and(|c| match *kind {
+                "webauthn" => crate::backend::identity::has_webauthn_security_key(c),
+                _ => c
+                    .config
+                    .as_ref()
+                    .is_none_or(|_| credential_enrolled(kind, c)),
+            })
         })
         .collect()
 }
@@ -658,6 +659,7 @@ fn full_identity(wire: wire::Identity) -> Identity {
     let mut identity = Identity::from(wire);
     identity.has_second_factor =
         Some(!second_factor_types(identity.credentials.as_ref()).is_empty());
+    identity.has_enrolled_strong_factor = Some(identity.has_enrolled_strong_factor());
     identity.has_password = Some(password_enrolled(identity.credentials.as_ref()));
     identity
 }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::csrf::CsrfForm;
-use crate::extractors::{Csrf, RequireSession};
+use crate::extractors::{Csrf, RequireSettingsSession};
 use crate::orgs::{self, MemberWrite, Org, Role};
 use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
@@ -102,7 +102,7 @@ pub(super) async fn members(
     OrgSlug(slug): OrgSlug,
     Query(query): Query<PageQuery>,
     headers: HeaderMap,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     themed: ThemedChrome,
 ) -> Response {
@@ -317,7 +317,7 @@ pub(super) async fn members_role(
         slug,
         identity_id: target_identity,
     }): Path<MemberTarget>,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     csrf: Csrf,
     actx: AuditCtx,
     CsrfForm(form): CsrfForm<RoleForm>,
@@ -364,7 +364,7 @@ pub(super) struct VisibilityForm {
 pub(super) async fn members_visibility(
     State(state): State<AppState>,
     OrgSlug(slug): OrgSlug,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     csrf: Csrf,
     actx: AuditCtx,
     CsrfForm(form): CsrfForm<VisibilityForm>,
@@ -453,7 +453,7 @@ pub(super) async fn members_hidden(
         slug,
         identity_id: target_identity,
     }): Path<MemberTarget>,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     actx: AuditCtx,
     CsrfForm(form): CsrfForm<HiddenForm>,
 ) -> Response {
@@ -509,7 +509,7 @@ pub(super) async fn members_remove(
         slug,
         identity_id: target_identity,
     }): Path<MemberTarget>,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     csrf: Csrf,
     actx: AuditCtx,
     _: CsrfForm<crate::csrf::NoPayload>,

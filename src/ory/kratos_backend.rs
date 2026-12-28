@@ -26,6 +26,7 @@ pub struct KratosBackend {
     pub(super) https: bool,
     pub(super) password_min_length: usize,
     pub(super) breach_check: Option<crate::password_policy::BreachCheck>,
+    pub(super) session_assurance_policy: crate::config::SessionAssurancePolicy,
 }
 
 impl KratosBackend {
@@ -43,6 +44,7 @@ impl KratosBackend {
             https: cfg.self_.is_https(),
             password_min_length,
             breach_check,
+            session_assurance_policy: cfg.auth.session_assurance_policy,
         })
     }
 
@@ -77,7 +79,32 @@ pub(crate) async fn create_unverified_test_identity(
 
 impl IdentityBackend for KratosBackend {
     async fn whoami(&self, cookie: Option<&str>) -> Result<WhoamiOutcome> {
-        kratos::whoami(&self.clients, cookie).await
+        let mut outcome = kratos::whoami(&self.clients, cookie).await?;
+        // Mirror Native's `highest_available` gate when a non-default policy is
+        // active (where operators lower Kratos's `session.whoami.required_aal`
+        // to `aal1` so Passkey AAL1 sessions can reach Forseti): any non-passkey
+        // AAL1 session (password, recovery, email code, OIDC, SAML) on an
+        // account with an enrolled AAL2 factor still returns `InsufficientAal`.
+        if self.session_assurance_policy != crate::config::SessionAssurancePolicy::Default
+            && let WhoamiOutcome::Ok(ref mut session) = outcome
+            && !session.satisfies_aal2()
+            && session.latest_auth_method() != Some("passkey")
+        {
+            let identity_id = session
+                .identity
+                .as_ref()
+                .map(|i| i.id.as_str())
+                .unwrap_or_default();
+            if identity_id.is_empty() {
+                return Ok(WhoamiOutcome::InsufficientAal);
+            }
+            let full = kratos::admin_get_identity_full(&self.clients, identity_id).await?;
+            if full.has_second_factor == Some(true) {
+                return Ok(WhoamiOutcome::InsufficientAal);
+            }
+            session.identity = Some(Box::new(full));
+        }
+        Ok(outcome)
     }
 
     fn has_session_cookie(&self, headers: &HeaderMap) -> bool {
@@ -679,5 +706,168 @@ mod tests {
                 AdminValidationError::PasswordBreached
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn whoami_enforces_highest_available_for_non_passkey_when_policy_active() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        use crate::config::SessionAssurancePolicy;
+
+        async fn stub_backend(
+            policy: SessionAssurancePolicy,
+            aal: &'static str,
+            method: &'static str,
+            has_totp: bool,
+            admin_error: bool,
+        ) -> Arc<KratosBackend> {
+            let app = axum::Router::new().fallback(move |req: axum::extract::Request| async move {
+                let path = req.uri().path();
+                if path == "/sessions/whoami" {
+                    return axum::Json(serde_json::json!({
+                        "id": "s1",
+                        "active": true,
+                        "authenticator_assurance_level": aal,
+                        "authentication_methods": [{ "method": method, "aal": aal }],
+                        "identity": {
+                            "id": "u1",
+                            "schema_id": "default",
+                            "schema_url": "",
+                            "traits": { "email": "u1@example.com" }
+                        }
+                    }))
+                    .into_response();
+                }
+                if admin_error {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                let creds = if has_totp {
+                    serde_json::json!({
+                        "totp": { "config": { "totp_url": "otpauth://..." } },
+                        "passkey": { "config": { "credentials": [{ "id": "pk-1" }] } }
+                    })
+                } else {
+                    serde_json::json!({
+                        "password": { "config": { "hashed_password": "$argon2" } }
+                    })
+                };
+                axum::Json(serde_json::json!({
+                    "id": "u1",
+                    "schema_id": "default",
+                    "schema_url": "",
+                    "traits": { "email": "u1@example.com" },
+                    "credentials": creds,
+                }))
+                .into_response()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut cfg = AppConfig::test_fixture();
+            cfg.kratos.public_url = base.clone();
+            cfg.kratos.admin_url = base;
+            cfg.auth.session_assurance_policy = policy;
+            KratosBackend::from_config(&cfg)
+        }
+
+        // Passkey AAL1 with TOTP enrolled -> Ok(aal1) (never spoofed as aal2) and skips admin call.
+        let pk = stub_backend(
+            SessionAssurancePolicy::PasswordRequiresSecondFactor,
+            "aal1",
+            "passkey",
+            true,
+            true,
+        )
+        .await;
+        let WhoamiOutcome::Ok(sess) = pk.whoami(Some("ory_kratos_session=tok")).await.unwrap()
+        else {
+            panic!("expected passkey AAL1 to pass");
+        };
+        assert!(!sess.satisfies_aal2());
+        assert_eq!(sess.aal_string(), "aal1");
+
+        // Default policy and genuine AAL2 sessions skip admin_get_identity_full (succeed even when admin returns 500).
+        let default_pol = stub_backend(
+            SessionAssurancePolicy::Default,
+            "aal1",
+            "password",
+            true,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            default_pol
+                .whoami(Some("ory_kratos_session=tok"))
+                .await
+                .unwrap(),
+            WhoamiOutcome::Ok(_)
+        ));
+        let aal2 = stub_backend(
+            SessionAssurancePolicy::PasswordRequiresSecondFactor,
+            "aal2",
+            "totp",
+            true,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            aal2.whoami(Some("ory_kratos_session=tok")).await.unwrap(),
+            WhoamiOutcome::Ok(_)
+        ));
+
+        // Recovery and OIDC AAL1 with TOTP enrolled -> InsufficientAal (mirrors Native highest_available).
+        for m in ["code_recovery", "link_recovery", "oidc", "password"] {
+            let b = stub_backend(
+                SessionAssurancePolicy::PasswordRequiresSecondFactor,
+                "aal1",
+                m,
+                true,
+                false,
+            )
+            .await;
+            assert!(
+                matches!(
+                    b.whoami(Some("ory_kratos_session=tok")).await.unwrap(),
+                    WhoamiOutcome::InsufficientAal
+                ),
+                "expected InsufficientAal for {m} when TOTP is enrolled"
+            );
+        }
+
+        // OIDC AAL1 without TOTP enrolled -> Ok(aal1) with populated identity metadata.
+        let oidc_no_2fa = stub_backend(
+            SessionAssurancePolicy::PasswordRequiresSecondFactor,
+            "aal1",
+            "oidc",
+            false,
+            false,
+        )
+        .await;
+        let WhoamiOutcome::Ok(oidc_sess) = oidc_no_2fa
+            .whoami(Some("ory_kratos_session=tok"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected oidc AAL1 without 2FA to pass");
+        };
+        assert_eq!(
+            oidc_sess
+                .identity
+                .as_ref()
+                .and_then(|i| i.has_second_factor),
+            Some(false)
+        );
+
+        // Admin lookup failure fails closed (propagates Err rather than allowing through).
+        let broken = stub_backend(
+            SessionAssurancePolicy::PasswordRequiresSecondFactor,
+            "aal1",
+            "code_recovery",
+            true,
+            true,
+        )
+        .await;
+        assert!(broken.whoami(Some("ory_kratos_session=tok")).await.is_err());
     }
 }

@@ -310,6 +310,7 @@ pub(crate) fn test_kratos_backend(public: &str, admin: &str) -> Arc<KratosBacken
         https: false,
         password_min_length: crate::config::IdentityConfig::default().password_min_length,
         breach_check: None,
+        session_assurance_policy: crate::config::SessionAssurancePolicy::Default,
     })
 }
 

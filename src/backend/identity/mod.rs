@@ -1,5 +1,13 @@
 //! Identity and session types.
 
+mod assurance;
+
+pub(crate) use assurance::credential_enrolled;
+pub(crate) use assurance::has_only_passwordless_webauthn;
+pub(crate) use assurance::has_only_spent_lookup_secret;
+#[cfg(feature = "identity-ory")]
+pub(crate) use assurance::has_webauthn_security_key;
+
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -198,6 +206,10 @@ pub struct Identity {
     /// Whether the identity has TOTP or a security key, as the backend counts them. `None` when
     /// it was read without its credentials.
     pub has_second_factor: Option<bool>,
+    /// Whether the identity has any strong factor enrolled (TOTP, WebAuthn security key,
+    /// recovery lookup codes, or Passkey), as the backend counts them. `None` when it was read
+    /// without its credentials.
+    pub has_enrolled_strong_factor: Option<bool>,
     /// Whether the identity has a password, as the backend judges it. `None` when it was read
     /// without its credentials.
     pub has_password: Option<bool>,
@@ -408,7 +420,7 @@ pub(crate) fn browser_init_url(base: &str, kind: FlowKind, init: FlowInit<'_>) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivilegedReason {
     /// `session_refresh_required`: session older than `privileged_session_max_age`.
-    #[cfg_attr(feature = "identity-native", expect(dead_code))]
+    #[cfg_attr(all(feature = "identity-native", not(test)), expect(dead_code))]
     SessionRefresh,
     /// `session_aal2_required`: settings group needs AAL2 but the session is AAL1.
     Aal2Required,

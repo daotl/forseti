@@ -283,6 +283,12 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
     let has_second_factor = creds
         .iter()
         .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn"));
+    let has_enrolled_strong_factor = creds.iter().any(|c| {
+        matches!(
+            c.kind.as_str(),
+            "totp" | "webauthn" | "lookup_secret" | "passkey"
+        )
+    });
     let has_password = creds.iter().any(|c| c.kind == "password");
     // Kratos identifies password credentials by the lowercased email, second factors by the
     // identity id, oidc by `provider:subject`.
@@ -336,6 +342,7 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
         // Needs the configured providers; the backend sets it.
         sole_sign_in_is_oidc: None,
         has_second_factor: Some(has_second_factor),
+        has_enrolled_strong_factor: Some(has_enrolled_strong_factor),
         has_password: Some(has_password),
         ever_verified: Some(row.first_verified_at.is_some()),
         id: row.id,

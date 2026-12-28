@@ -10,7 +10,7 @@ use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::config::BrandConfig;
 use crate::csrf::CsrfForm;
-use crate::extractors::{Csrf, RequireSession, forbid_response};
+use crate::extractors::{Csrf, RequireSettingsSession, forbid_response};
 use crate::orgs::{self, Org, logo};
 use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
@@ -106,7 +106,7 @@ pub(super) async fn branding(
     State(state): State<AppState>,
     OrgSlug(slug): OrgSlug,
     headers: HeaderMap,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     themed: ThemedChrome,
 ) -> Response {
@@ -283,7 +283,7 @@ pub(super) async fn branding_save(
     State(state): State<AppState>,
     OrgSlug(slug): OrgSlug,
     headers: HeaderMap,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     csrf: Csrf,
     actx: AuditCtx,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
@@ -441,7 +441,7 @@ use crate::theming::image::{MAX_LOGO_BYTES, validate_logo};
 pub(super) async fn logo_upload(
     State(state): State<AppState>,
     OrgSlug(slug): OrgSlug,
-    sess: RequireSession,
+    sess: RequireSettingsSession,
     csrf: Csrf,
     actx: AuditCtx,
     headers: HeaderMap,

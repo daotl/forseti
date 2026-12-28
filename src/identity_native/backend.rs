@@ -96,7 +96,7 @@ impl NativeBackend {
 impl IdentityBackend for NativeBackend {
     async fn whoami(&self, cookie: Option<&str>) -> Result<WhoamiOutcome> {
         match cookie.and_then(|c| self.session_token(c)) {
-            Some(token) => session::whoami(&self.db, &token).await,
+            Some(token) => session::whoami(&self.db, &token, self.session_assurance_policy).await,
             None => Ok(WhoamiOutcome::None),
         }
     }

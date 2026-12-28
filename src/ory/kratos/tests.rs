@@ -417,6 +417,7 @@ fn fixture_identity(configs: bool) -> Identity {
         ])),
         sole_sign_in_is_oidc: None,
         has_second_factor: None,
+        has_enrolled_strong_factor: None,
         has_password: None,
         ever_verified: None,
     }
@@ -427,6 +428,7 @@ fn fixture_identity(configs: bool) -> Identity {
 fn full_fixture_identity() -> Identity {
     Identity {
         has_second_factor: Some(true),
+        has_enrolled_strong_factor: Some(true),
         has_password: Some(true),
         ..fixture_identity(true)
     }
@@ -1194,7 +1196,7 @@ async fn admin_get_identity_variants_map_404() {
     seen[0].assert("GET", "/adm/admin/identities/a+b", None);
     seen[0].assert_no_body();
     let full = Some(
-        "include_credential=password&include_credential=totp&include_credential=webauthn&include_credential=lookup_secret&include_credential=oidc",
+        "include_credential=password&include_credential=totp&include_credential=webauthn&include_credential=lookup_secret&include_credential=oidc&include_credential=passkey",
     );
     seen[5].assert("GET", "/adm/admin/identities/x", full);
     seen[8].assert("GET", "/adm/admin/identities/x", full);
@@ -1591,6 +1593,7 @@ async fn schema_documents_follow_relative_next_on_configured_endpoint() {
         https: false,
         password_min_length: crate::config::IdentityConfig::default().password_min_length,
         breach_check: None,
+        session_assurance_policy: crate::config::SessionAssurancePolicy::Default,
     };
     backend
         .warn_on_profile_schema_mismatch(&cfg)
@@ -1786,6 +1789,22 @@ fn second_factor_follows_totp_lookup_and_security_keys() {
         Some(false),
         "a passwordless key is no second factor"
     );
+    // Empty credential placeholders (config present but no codes / totp_url) must not mark 2FA enrolled.
+    for (label, creds) in [
+        (
+            "empty lookup_secret",
+            json!({"lookup_secret": {"identifiers": ["t@x.test"], "config": {"recovery_codes": []}}}),
+        ),
+        (
+            "empty totp",
+            json!({"totp": {"identifiers": ["t@x.test"], "config": {}}}),
+        ),
+    ] {
+        let parsed =
+            full_identity(serde_json::from_str::<wire::Identity>(&identity_with(creds)).unwrap());
+        assert_eq!(parsed.has_second_factor, Some(false), "{label}");
+        assert_eq!(parsed.has_enrolled_strong_factor, Some(false), "{label}");
+    }
     assert_eq!(
         Identity::from(
             serde_json::from_str::<wire::Identity>(&identity_with(json!({"totp": id}))).unwrap()
@@ -2685,4 +2704,42 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
     seen[17].assert_json(
         r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"},{"op":"add","path":"/metadata_admin","value":{"forseti_ever_verified":true}}]"#,
     );
+}
+
+#[test]
+fn second_factor_types_ignores_all_spent_lookup_secret_but_reset_keeps_it() {
+    let mut spent = HashMap::new();
+    spent.insert(
+        "lookup_secret".into(),
+        Credential {
+            config: Some(json!({
+                "recovery_codes": [
+                    { "code": "c1", "used_at": "2026-01-01T00:00:00Z" }
+                ]
+            })),
+            ..Default::default()
+        },
+    );
+    assert!(second_factor_types(Some(&spent)).is_empty());
+
+    let mut unused = HashMap::new();
+    unused.insert(
+        "lookup_secret".into(),
+        Credential {
+            config: Some(json!({
+                "recovery_codes": [
+                    { "code": "c1", "used_at": "2026-01-01T00:00:00Z" },
+                    { "code": "c2", "used_at": null }
+                ]
+            })),
+            ..Default::default()
+        },
+    );
+    assert_eq!(second_factor_types(Some(&unused)), vec!["lookup_secret"]);
+
+    // When `config` is omitted (as in `admin_reset_second_factors`), key presence still counts
+    // so admins can clear exhausted `lookup_secret` rows.
+    let mut no_config = HashMap::new();
+    no_config.insert("lookup_secret".into(), Credential::default());
+    assert_eq!(second_factor_types(Some(&no_config)), vec!["lookup_secret"]);
 }
