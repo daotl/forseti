@@ -126,6 +126,55 @@ pub struct IdentitySchemaDoc {
     pub schema: Value,
 }
 
+/// Resolve local `#/...` JSON Pointer `$ref`s within `root`, bounding chain depth
+/// and refusing `$id` sub-resource jumps so nested resources never resolve fragments
+/// against the outer schema document.
+pub(crate) fn resolve_local_ref<'a>(root: &'a Value, mut node: &'a Value) -> Option<&'a Value> {
+    let mut refs = 0;
+    if !std::ptr::eq(node, root) && node.get("$id").is_some() {
+        return None;
+    }
+    while let Some(reference) = node.get("$ref") {
+        refs += 1;
+        if refs > 32 {
+            return None;
+        }
+        let pointer = reference
+            .as_str()
+            .and_then(|s| s.strip_prefix('#'))
+            .filter(|p| p.starts_with('/') && !p.contains('%'))?;
+        // A pointer may jump into a nested resource without visiting its ancestors
+        // in the walk. Never resolve subsequent fragments against the outer root.
+        let mut prefix = pointer;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if root.pointer(prefix).is_some_and(|n| n.get("$id").is_some()) {
+                return None;
+            }
+            prefix = parent;
+        }
+        node = root.pointer(pointer)?;
+    }
+    Some(node)
+}
+
+/// True when a JSON Schema node uses composition, conditional, or pattern-matching
+/// keywords whose full property set cannot be determined from `properties` alone.
+pub(crate) fn schema_has_composition_keywords(node: &Value) -> bool {
+    [
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "if",
+        "patternProperties",
+        "$dynamicRef",
+        "$recursiveRef",
+        "dependencies",
+        "dependentSchemas",
+    ]
+    .iter()
+    .any(|k| node.get(k).is_some())
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Identity {
     pub id: String,
@@ -707,5 +756,90 @@ mod tests {
             .with_timezone(&chrono::Utc);
         assert!(session_created("2026-09-29T11:30:00Z").is_new_account(now));
         assert!(!session_created("2026-09-29T10:00:00Z").is_new_account(now));
+    }
+
+    #[test]
+    fn resolve_local_ref_bounds_cycles_and_refuses_subresource_id_jumps() {
+        let valid = serde_json::json!({
+            "$id": "https://example.org/root",
+            "definitions": {
+                "a": { "$ref": "#/definitions/b" },
+                "b": { "type": "string" }
+            },
+            "properties": { "x": { "$ref": "#/definitions/a" } }
+        });
+        assert_eq!(
+            resolve_local_ref(&valid, &valid["properties"]["x"]),
+            Some(&serde_json::json!({ "type": "string" }))
+        );
+
+        let cyclic = serde_json::json!({
+            "definitions": {
+                "a": { "$ref": "#/definitions/b" },
+                "b": { "$ref": "#/definitions/a" }
+            }
+        });
+        assert_eq!(
+            resolve_local_ref(&cyclic, &cyclic["definitions"]["a"]),
+            None
+        );
+
+        let nested_id = serde_json::json!({
+            "$id": "https://example.org/outer",
+            "definitions": {
+                "inner": { "$id": "inner", "target": { "type": "string" } }
+            },
+            "properties": { "x": { "$ref": "#/definitions/inner/target" } }
+        });
+        assert_eq!(
+            resolve_local_ref(&nested_id, &nested_id["properties"]["x"]),
+            None
+        );
+
+        let external_or_encoded = serde_json::json!({
+            "properties": {
+                "ext": { "$ref": "https://example.org/other.json#/a" },
+                "enc": { "$ref": "#/definitions/foo%20bar" }
+            }
+        });
+        assert_eq!(
+            resolve_local_ref(
+                &external_or_encoded,
+                &external_or_encoded["properties"]["ext"]
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_local_ref(
+                &external_or_encoded,
+                &external_or_encoded["properties"]["enc"]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn schema_has_composition_keywords_detects_composed_nodes() {
+        assert!(!schema_has_composition_keywords(
+            &serde_json::json!({ "type": "object", "properties": {} })
+        ));
+        for kw in [
+            "oneOf",
+            "anyOf",
+            "allOf",
+            "if",
+            "patternProperties",
+            "$dynamicRef",
+            "$recursiveRef",
+            "dependencies",
+            "dependentSchemas",
+        ] {
+            let mut obj = serde_json::Map::new();
+            obj.insert(kw.to_string(), serde_json::json!([]));
+            assert!(
+                schema_has_composition_keywords(&Value::Object(obj)),
+                "expected {kw} to be detected"
+            );
+        }
     }
 }
