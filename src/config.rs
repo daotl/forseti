@@ -1455,11 +1455,12 @@ pub fn native_only_identity_keys_set(identity: &IdentityConfig) -> Vec<&'static 
     let IdentityConfig {
         unverified_ttl_days: _,
         privileged_session_minutes: _,
+        // Both builds enforce these on admin password writes (Native on self-service too).
+        password_min_length: _,
+        password_breach_check: _,
         // Warned about on its own, with the Kratos setting that replaces it.
         registration_enabled: _,
         session_lifespan_hours,
-        password_min_length,
-        password_breach_check,
         login_ip_rate_per_minute,
         login_ip_rate_per_hour,
         login_identifier_rate_per_15m,
@@ -1474,14 +1475,6 @@ pub fn native_only_identity_keys_set(identity: &IdentityConfig) -> Vec<&'static 
         (
             "session_lifespan_hours",
             *session_lifespan_hours != d.session_lifespan_hours,
-        ),
-        (
-            "password_min_length",
-            *password_min_length != d.password_min_length,
-        ),
-        (
-            "password_breach_check",
-            *password_breach_check != d.password_breach_check,
         ),
         (
             "login_ip_rate_per_minute",
@@ -3552,14 +3545,12 @@ mod tests {
     fn native_only_identity_keys_are_listed_when_set() {
         assert!(native_only_identity_keys_set(&IdentityConfig::default()).is_empty());
         let shared: IdentityConfig = serde_json::from_str(
-            r#"{"unverified_ttl_days": 30, "privileged_session_minutes": 5, "registration_enabled": false}"#,
+            r#"{"unverified_ttl_days": 30, "privileged_session_minutes": 5, "password_min_length": 12, "password_breach_check": false, "registration_enabled": false}"#,
         )
         .unwrap();
         assert!(native_only_identity_keys_set(&shared).is_empty());
         for (key, value) in [
             ("session_lifespan_hours", "48"),
-            ("password_min_length", "12"),
-            ("password_breach_check", "false"),
             ("login_ip_rate_per_minute", "0"),
             ("login_ip_rate_per_hour", "0"),
             ("login_identifier_rate_per_15m", "0"),

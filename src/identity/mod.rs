@@ -376,7 +376,7 @@ pub async fn prune_unverified(
 /// are ignored too: they're typically API-only identities (or test
 /// fixtures) that have no concept of "verified".
 fn should_prune(ident: &crate::backend::identity::Identity, cutoff: DateTime<Utc>) -> bool {
-    if ident.was_ever_verified() {
+    if ident.was_ever_verified() || ident.is_admin_provisioned() {
         return false;
     }
     // `created_at` is an ISO-8601 string; an unparseable timestamp is
@@ -606,6 +606,15 @@ mod tests {
             Some(vec![historical_verified_at]),
         );
         assert!(!should_prune(&with_hist, cutoff()));
+
+        let mut admin_provisioned = ident(
+            Some("2025-01-01T00:00:00Z"),
+            Some(vec![addr("a@example.com", false)]),
+        );
+        admin_provisioned.metadata_admin = Some(serde_json::json!({
+            crate::backend::identity::METADATA_ADMIN_PROVISIONED: true
+        }));
+        assert!(!should_prune(&admin_provisioned, cutoff()));
     }
 
     #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
@@ -658,7 +667,6 @@ mod tests {
             issuer: "http://localhost:3000",
         };
         let outcome = prune_unverified(&env, 0, Some(&id)).await.unwrap();
-        let _ = std::fs::remove_file(&key_path);
         assert_eq!(outcome.deleted, 0);
         assert!(
             backend
@@ -666,6 +674,80 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+        // Direct DeleteReason::Prune guard in delete_identity must also refuse it.
+        let direct_est = delete_with(&db, &backend, &oauth, &id, DeleteReason::Prune, false).await;
+        assert!(matches!(direct_est, Err(DeleteError::Verified)));
+
+        // Unverified admin-created identities must also survive both should_prune and DeleteReason::Prune.
+        let admin_created = backend
+            .admin_create_identity(&crate::backend::identity::AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "admin-prov-prune@example.test".into(),
+                email_verified: false,
+                first_name: Some("Pre".into()),
+                last_name: Some("Provisioned".into()),
+                preferred_language: None,
+                traits: serde_json::json!({ "email": "admin-prov-prune@example.test" }),
+                password: None,
+            })
+            .await
+            .unwrap();
+        async {
+            let aid = admin_created.id.clone();
+            Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                use crate::schema::identities;
+                use diesel::prelude::*;
+                diesel::update(identities::table.find(&aid))
+                    .set(identities::created_at.eq("2025-01-01T00:00:00Z"))
+                    .execute(c)
+            })?)
+        }
+        .await
+        .unwrap();
+        let outcome = prune_unverified(&env, 0, Some(&admin_created.id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.deleted, 0);
+        let direct_prov = delete_with(
+            &db,
+            &backend,
+            &oauth,
+            &admin_created.id,
+            DeleteReason::Prune,
+            false,
+        )
+        .await;
+        assert!(matches!(direct_prov, Err(DeleteError::Verified)));
+        assert!(
+            backend
+                .admin_get_identity_optional(&admin_created.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // An unverified self-registered squatter must NOT evade pruning by touching updated_at.
+        let squatter_id = plant_native(&db, 1, "2025-01-01T00:00:00Z", false)
+            .await
+            .unwrap()
+            .remove(0);
+        backend
+            .admin_set_identity_language(&squatter_id, "de")
+            .await
+            .unwrap();
+        let squatter_outcome = prune_unverified(&env, 1, Some(&squatter_id)).await.unwrap();
+        let _ = std::fs::remove_file(&key_path);
+        assert_eq!(
+            squatter_outcome.deleted, 1,
+            "touching updated_at must not extend an unverified squatter's prune TTL"
+        );
+        assert!(
+            backend
+                .admin_get_identity_optional(&squatter_id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -64,6 +64,7 @@ pub(crate) async fn create_unverified_test_identity(
 ) -> Result<String> {
     let body = super::kratos_wire::CreateIdentityBody {
         schema_id: "default",
+        metadata_admin: None,
         traits: serde_json::json!({ "email": email, "name": { "first": "Prune", "last": "Test" } }),
         verifiable_addresses: None,
         credentials: None,

@@ -1880,12 +1880,16 @@ The complement to external mode, for **internal** orgs: an owner registers email
 [identity]
 unverified_ttl_days = 7
 privileged_session_minutes = 15
+password_min_length = 15
+password_breach_check = true
 ```
 
-- `unverified_ttl_days` — TTL applied by the `unverified-prune` CLI. Identities whose verifiable addresses are all unverified are deleted when both the identity and its newest address were created more than N days ago (an address without a timestamp counts as the identity's age). Default `7`. GitHub uses `30`; we run more aggressive because a stuck unverified squatter blocks the legitimate owner. Operators with a slower onboarding flow can dial up.
+- `unverified_ttl_days` — TTL applied by the `unverified-prune` CLI. Identities whose verifiable addresses are all unverified (and that were never previously verified or provisioned by an admin) are deleted when both the identity and its newest address were created more than N days ago (an address without a timestamp counts as the identity's age). Default `7`. GitHub uses `30`; we run more aggressive because a stuck unverified squatter blocks the legitimate owner. Operators with a slower onboarding flow can dial up.
 - `privileged_session_minutes`: how long after sign-in a session may change settings without signing in again. Default `15`. Forseti uses it for the password-page deadline and for the settings pages it gates itself; on the Ory build Kratos enforces its own `selfservice.flows.settings.privileged_session_max_age`, so keep the two equal. On the native build it is the only setting for the window.
+- `password_min_length`: shortest accepted password in characters after NFC normalisation (`8` to `256`, default `15`; checked at boot on both builds). Applies to all passwords on the native build and to Tier-1 admin password writes (`/admin/identities/new`, `/admin/identities/{id}/edit`) on the Ory build.
+- `password_breach_check`: when `true` (default), checks passwords against the HaveIBeenPwned range API (first 5 hex characters of SHA-1, fail-open on timeout/error). Applies to all passwords on the native build and to Tier-1 admin password writes on the Ory build; set `false` on air-gapped installs.
 
-The native build reads more keys here (session lifespan, password policy, sign-in throttles, closing self-registration with `registration_enabled`, upstream providers); see the native guide's [`[identity]` configuration](./operator-guide-native.md#identity-configuration). The Kratos build reads no other `[identity]` keys; its identity settings live in `kratos.yml` (see [Kratos configuration](./operator-guide-kratos.md#kratos-configuration)).
+The native build reads more keys here (session lifespan, sign-in throttles, closing self-registration with `registration_enabled`, upstream providers); see the native guide's [`[identity]` configuration](./operator-guide-native.md#identity-configuration). Other Kratos identity settings live in `kratos.yml` (see [Kratos configuration](./operator-guide-kratos.md#kratos-configuration)).
 
 ### Unverified-account reaper
 

@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 use crate::argon2_pool::{self, HashError};
 
 pub(crate) use crate::password_policy::{
-    BreachCheck, MAX_LENGTH, MIN_LENGTH_FLOOR, PolicyError, check_policy, normalise,
+    BreachCheck, MAX_LENGTH, PolicyError, check_policy, normalise,
 };
 
 /// `identity_credentials.config` for kind `password`.

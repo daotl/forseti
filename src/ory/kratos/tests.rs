@@ -2347,11 +2347,11 @@ async fn admin_create_identity_handles_password_verification_and_errors() {
     let seen = stub.seen();
     seen[0].assert("POST", "/adm/admin/identities", None);
     seen[0].assert_json(
-        r#"{"schema_id":"default","traits":{"email":"new@example.com","name":{"first":"Ada","last":"Lovelace"},"preferred_language":"en","username":"ada"},"verifiable_addresses":[{"status":"completed","value":"new@example.com","verified":true,"via":"email"}],"credentials":{"password":{"config":{"password":"SuperSecretPassword!99"}}}}"#,
+        r#"{"schema_id":"default","metadata_admin":{"forseti_ever_verified":true},"traits":{"email":"new@example.com","name":{"first":"Ada","last":"Lovelace"},"preferred_language":"en","username":"ada"},"verifiable_addresses":[{"status":"completed","value":"new@example.com","verified":true,"via":"email"}],"credentials":{"password":{"config":{"password":"SuperSecretPassword!99"}}}}"#,
     );
     seen[1].assert("POST", "/adm/admin/identities", None);
     seen[1].assert_json(
-        r#"{"schema_id":"custom","traits":{"email":"nopw@example.com"},"verifiable_addresses":[{"status":"pending","value":"nopw@example.com","verified":false,"via":"email"}]}"#,
+        r#"{"schema_id":"custom","metadata_admin":{"forseti_admin_provisioned":true},"traits":{"email":"nopw@example.com"},"verifiable_addresses":[{"status":"pending","value":"nopw@example.com","verified":false,"via":"email"}]}"#,
     );
 }
 
@@ -2467,7 +2467,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     seen[0].assert("GET", "/adm/admin/identities/i1", None);
     seen[1].assert("PUT", "/adm/admin/identities/i1", None);
     seen[1].assert_json(
-        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"}}"#,
+        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1","forseti_admin_provisioned":true},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"}}"#,
     );
     seen[2].assert("PATCH", "/adm/admin/identities/i1", None);
     seen[2].assert_json(
@@ -2477,7 +2477,7 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     seen[3].assert("GET", "/adm/admin/identities/i1", None);
     seen[4].assert("PUT", "/adm/admin/identities/i1", None);
     seen[4].assert_json(
-        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
+        r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1","forseti_admin_provisioned":true},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
     );
     seen[5].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
     seen[6].assert("PATCH", "/adm/admin/identities/i1", None);
@@ -2525,6 +2525,16 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": false, "via": "email", "status": "pending"}]
     }"#;
 
+    let after_put_renamed_unverified = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "metadata_admin": {"forgejo_aud": "u:1", "forseti_ever_verified": true},
+        "traits": {"email": "renamed@example.com"},
+        "verifiable_addresses": [{"id": "va-2", "value": "renamed@example.com", "verified": false, "via": "email", "status": "pending"}]
+    }"#;
+
     let stub = Stub::new(vec![
         // Case 1: rejected PUT (400) with new_password must NOT revoke sessions
         ok(verified_current),
@@ -2546,6 +2556,10 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         ok(verified_current),
         ok(verified_current),
         ok(after_patch_unverified),
+        // Case 6: changing email of a verified identity with email_verified = true when PATCH fails still preserves forseti_ever_verified = true
+        ok(verified_current),
+        ok(after_put_renamed_unverified),
+        reply(500, "{}"),
     ])
     .await;
     let c = &stub.clients;
@@ -2584,11 +2598,27 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
     let unverify = AdminUpdateIdentity {
         email_verified: false,
         new_password: None,
-        ..with_pw
+        ..with_pw.clone()
     };
     let unverified = admin_update_identity(c, "i1", &unverify).await.unwrap();
     assert!(!unverified.verification_update_failed);
     assert!(unverified.identity.was_ever_verified());
+
+    let rename_verified = AdminUpdateIdentity {
+        email: "renamed@example.com".into(),
+        email_verified: true,
+        traits: serde_json::json!({"email": "renamed@example.com"}),
+        new_password: None,
+        ..with_pw
+    };
+    let renamed = admin_update_identity(c, "i1", &rename_verified)
+        .await
+        .unwrap();
+    assert!(renamed.verification_update_failed);
+    assert!(
+        renamed.identity.was_ever_verified(),
+        "established identity must remain ever_verified even when follow-up verification PATCH fails"
+    );
 
     let seen = stub.seen();
     // Cases 1 & 2: only GET + PUT each, zero DELETE /sessions
@@ -2610,4 +2640,11 @@ async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_add
         r#"{"metadata_admin":{"forgejo_aud":"u:1","forseti_ever_verified":true},"schema_id":"default","state":"active","traits":{"email":"a@example.com"}}"#,
     );
     seen[11].assert("PATCH", "/adm/admin/identities/i1", None);
+    // Case 6: GET, PUT stamps forseti_ever_verified atomically even when email_verified = true, PATCH fails
+    seen[12].assert("GET", "/adm/admin/identities/i1", None);
+    seen[13].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[13].assert_json(
+        r#"{"metadata_admin":{"forgejo_aud":"u:1","forseti_ever_verified":true},"schema_id":"default","state":"active","traits":{"email":"renamed@example.com"}}"#,
+    );
+    seen[14].assert("PATCH", "/adm/admin/identities/i1", None);
 }

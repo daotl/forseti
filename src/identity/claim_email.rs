@@ -815,6 +815,93 @@ mod registration_closed_tests {
         );
     }
 
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn claim_post_refuses_established_and_admin_provisioned_identities_without_minting_reveal()
+     {
+        use crate::backend::IdentityBackend as _;
+        use crate::backend::identity::{AdminCreateIdentity, AdminUpdateIdentity};
+        use crate::flash::{CLAIM_CODE_TTL_SECONDS, take_secret_reveal};
+
+        let db = crate::db::test_pool().await;
+        let backend = crate::backend::IdentityImpl::for_test(&db);
+
+        let established = backend
+            .admin_create_identity_verified("default", "est-post@x.test", "A", "B")
+            .await
+            .unwrap()
+            .expect("the address is free");
+        backend
+            .admin_update_identity(
+                &established.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "est-post@x.test".into(),
+                    email_verified: false,
+                    first_name: Some("A".into()),
+                    last_name: Some("B".into()),
+                    preferred_language: None,
+                    traits: serde_json::json!({ "email": "est-post@x.test" }),
+                    new_password: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let admin_prov = backend
+            .admin_create_identity(&AdminCreateIdentity {
+                schema_id: "default".into(),
+                email: "prov-post@x.test".into(),
+                email_verified: false,
+                first_name: Some("C".into()),
+                last_name: Some("D".into()),
+                preferred_language: None,
+                traits: serde_json::json!({ "email": "prov-post@x.test" }),
+                password: None,
+            })
+            .await
+            .unwrap();
+
+        let app = app_on(db.clone(), true);
+        for (email, protected_id) in [
+            ("est-post@x.test", &established.id),
+            ("prov-post@x.test", &admin_prov.id),
+        ] {
+            let (status, loc) = send(
+                &app,
+                Request::post("/claim-email"),
+                &format!("_csrf=tok&email={email}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            let token = loc
+                .as_deref()
+                .and_then(|l| l.strip_prefix("/claim-email/confirm?token="))
+                .expect("redirect to confirm with token");
+            assert!(
+                take_secret_reveal(&db, CLAIM_CODE_TTL_SECONDS, token)
+                    .await
+                    .is_none(),
+                "POST /claim-email must serve a decoy token for {email}"
+            );
+            let payloads: Vec<String> = async {
+                Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                    use crate::schema::secret_reveals;
+                    use diesel::prelude::*;
+                    secret_reveals::table
+                        .select(secret_reveals::payload)
+                        .load(c)
+                })?)
+            }
+            .await
+            .unwrap();
+            assert!(
+                payloads.iter().all(|p| !p.contains(protected_id.as_str())),
+                "no secret_reveals row may reference protected identity {protected_id}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn claim_handlers_serve_while_registration_is_open() {
         let app = app(true).await;

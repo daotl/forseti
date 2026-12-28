@@ -821,8 +821,18 @@ pub async fn admin_create_identity(
     clients: &KratosClients,
     input: &AdminCreateIdentity,
 ) -> std::result::Result<Identity, AdminIdentityError> {
+    let metadata_admin = if input.email_verified {
+        Some(serde_json::json!({
+            crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED: true
+        }))
+    } else {
+        Some(serde_json::json!({
+            crate::backend::identity::METADATA_ADMIN_PROVISIONED: true
+        }))
+    };
     let body = wire::CreateIdentityBody {
         schema_id: &input.schema_id,
+        metadata_admin,
         traits: input.traits.clone(),
         verifiable_addresses: Some(vec![wire::NewAddress {
             status: if input.email_verified {
@@ -868,9 +878,10 @@ fn stamp_metadata_admin_bool(
 
 /// Admin UI identity update: round-trips metadata, state, and schema; updates traits and
 /// optional password (revoking sessions immediately after PUT); stamps
-/// `metadata_admin.forseti_ever_verified` when unverifying a previously verified identity;
-/// and patches `verifiable_addresses` when the resulting email verification flag differs
-/// from the requested state.
+/// `metadata_admin.forseti_ever_verified` whenever the identity was previously verified
+/// (or `metadata_admin.forseti_admin_provisioned` when editing an unverified identity while
+/// leaving it unverified); and patches `verifiable_addresses` when the resulting email
+/// verification flag differs from the requested state.
 pub async fn admin_update_identity(
     clients: &KratosClients,
     id: &str,
@@ -886,11 +897,19 @@ pub async fn admin_update_identity(
         }
     };
     let setting_password = input.new_password.is_some();
-    let was_verified = current
-        .verifiable_addresses
-        .iter()
-        .flatten()
-        .any(|a| a.verified || a.verified_at.is_some());
+    let already_ever_verified = current
+        .metadata_admin
+        .as_ref()
+        .and_then(|v| v.as_ref())
+        .and_then(|v| v.get(crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let was_verified = already_ever_verified
+        || current
+            .verifiable_addresses
+            .iter()
+            .flatten()
+            .any(|a| a.verified || a.verified_at.is_some());
     let state = current
         .state
         .map_or(IdentityState::Active, IdentityState::from);
@@ -925,10 +944,16 @@ pub async fn admin_update_identity(
         ..Default::default()
     };
     let mut body = update_body(current, state, input.traits.clone());
-    if was_verified && !input.email_verified {
+    if was_verified {
         body.metadata_admin = stamp_metadata_admin_bool(
             body.metadata_admin,
             crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED,
+            true,
+        );
+    } else {
+        body.metadata_admin = stamp_metadata_admin_bool(
+            body.metadata_admin,
+            crate::backend::identity::METADATA_ADMIN_PROVISIONED,
             true,
         );
     }
@@ -1442,6 +1467,7 @@ pub async fn admin_create_identity_verified(
 ) -> Result<Option<Identity>> {
     let body = wire::CreateIdentityBody {
         schema_id,
+        metadata_admin: None,
         traits: serde_json::json!({
             "email": email,
             "name": { "first": first, "last": last },

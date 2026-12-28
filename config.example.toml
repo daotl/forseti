@@ -343,23 +343,26 @@ support_email = "support@example.com"
 # Identity-management knobs. `unverified_ttl_days` is the window used by the
 # `forseti unverified-prune` CLI: an identity with only unverified addresses is
 # deleted when it and its newest address are older than this many days, unless
-# it is the sole owner of an organization with other members. Default 7
-# keeps an unverified squatter from blocking the legitimate owner of an address;
-# dial up for slower onboarding flows. `privileged_session_minutes` (both
-# builds) is how long after sign-in settings changes go through without
-# re-authentication; on the Ory build it must match Kratos's
-# `privileged_session_max_age`.
+# it is the sole owner of an organization with other members, was previously
+# verified, or was provisioned by an admin. Default 7 keeps an unverified
+# squatter from blocking the legitimate owner of an address; dial up for slower
+# onboarding flows. `privileged_session_minutes` (both builds) is how long
+# after sign-in settings changes go through without re-authentication; on the
+# Ory build it must match Kratos's `privileged_session_max_age`.
+# `password_min_length` (8 to 256, both builds): shortest accepted password,
+# counted in characters after NFC normalisation. Values below 15 fit only with
+# a second factor (NIST SP 800-63B-4). Applies to all passwords on the native
+# build, and to Tier-1 admin password writes (`/admin/identities/new` and
+# `/admin/identities/{id}/edit`) on the Ory build.
+# `password_breach_check` (both builds): sends the first five hex characters of
+# the password's SHA-1 to the HaveIBeenPwned range API and lets the password
+# through when the lookup fails. Set false where Forseti must not reach
+# api.pwnedpasswords.com (including air-gapped Ory builds that use admin
+# password writes).
 #
 # Native build only, with their defaults below:
 # `session_lifespan_hours` (1 to 8760): a session ends this long after its last
 # sign-in, re-authentication or second-factor step, however active it is.
-# `password_min_length` (8 to 256): shortest accepted password, counted in
-# characters after NFC normalisation. Values below 15 fit only with a second
-# factor (NIST SP 800-63B-4).
-# `password_breach_check`: sends the first five hex characters of the
-# password's SHA-1 to the HaveIBeenPwned range API and lets the password
-# through when the lookup fails. Set false where Forseti must not reach
-# api.pwnedpasswords.com.
 # `login_ip_rate_per_minute`, `login_ip_rate_per_hour`: sign-in form submits
 # per client IP (a plain 429 past either bucket).
 # `login_identifier_rate_per_15m`: password attempts per email address per 15

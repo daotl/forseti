@@ -914,11 +914,54 @@ mod tests {
             .await;
         assert!(matches!(collision, Err(AdminIdentityError::EmailTaken)));
 
-        // Seed a recovery code before changing the email and verify the email change deletes it.
+        // Seed a recovery code plus a pending self-service verification flow and flow-bound code
+        // before changing the email and verify the email change deletes all of them.
         let _old_email_code = backend
             .admin_create_recovery_code(&created.id)
             .await
             .unwrap();
+        let verify_flow_id = uuid::Uuid::new_v4().to_string();
+        let verify_code_id = uuid::Uuid::new_v4().to_string();
+        async {
+            let id = created.id.clone();
+            let fid = verify_flow_id.clone();
+            let cid = verify_code_id.clone();
+            let now = crate::db::now_rfc3339();
+            Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
+                use crate::schema::{identity_codes, identity_flows};
+                use diesel::prelude::*;
+                diesel::insert_into(identity_flows::table)
+                    .values((
+                        identity_flows::id.eq(&fid),
+                        identity_flows::kind
+                            .eq(crate::backend::identity::FlowKind::Verification.path_segment()),
+                        identity_flows::state.eq("sent_email"),
+                        identity_flows::identity_id.eq(Some(&id)),
+                        identity_flows::refresh.eq(0),
+                        identity_flows::request_url.eq("http://localhost:3000/verification"),
+                        identity_flows::context.eq("{}"),
+                        identity_flows::version.eq(0),
+                        identity_flows::issued_at.eq(&now),
+                        identity_flows::expires_at.eq("2099-01-01T00:00:00Z"),
+                    ))
+                    .execute(c)?;
+                diesel::insert_into(identity_codes::table)
+                    .values((
+                        identity_codes::id.eq(&cid),
+                        identity_codes::flow_id.eq(&fid),
+                        identity_codes::purpose.eq("verification"),
+                        identity_codes::identity_id.eq(Option::<&str>::None),
+                        identity_codes::address.eq("unverified@example.test"),
+                        identity_codes::code_mac.eq("mac"),
+                        identity_codes::attempts.eq(0),
+                        identity_codes::expires_at.eq("2099-01-01T00:00:00Z"),
+                        identity_codes::created_at.eq(&now),
+                    ))
+                    .execute(c)
+            })?)
+        }
+        .await
+        .unwrap();
 
         // Flip verified false -> true, update email/name/lang without setting password.
         let out = backend
@@ -947,22 +990,44 @@ mod tests {
             out.identity.traits.as_ref().unwrap()["preferred_language"],
             "de"
         );
-        let codes_after_rename: i64 = async {
+        let (codes_after_rename, flow_codes_after_rename, verify_flows_after_rename): (
+            i64,
+            i64,
+            i64,
+        ) = async {
             let id = created.id.clone();
+            let fid = verify_flow_id.clone();
             Ok::<_, anyhow::Error>(crate::db_interact!(&db, |c| {
-                use crate::schema::identity_codes;
+                use crate::schema::{identity_codes, identity_flows};
                 use diesel::prelude::*;
-                identity_codes::table
+                let id_codes = identity_codes::table
                     .filter(identity_codes::identity_id.eq(&id))
                     .count()
-                    .get_result(c)
+                    .get_result(c)?;
+                let fl_codes = identity_codes::table
+                    .filter(identity_codes::flow_id.eq(&fid))
+                    .count()
+                    .get_result(c)?;
+                let flows = identity_flows::table
+                    .filter(identity_flows::id.eq(&fid))
+                    .count()
+                    .get_result(c)?;
+                Ok::<_, diesel::result::Error>((id_codes, fl_codes, flows))
             })?)
         }
         .await
         .unwrap();
         assert_eq!(
             codes_after_rename, 0,
-            "changing email should retire pending codes"
+            "changing email should retire identity-bound codes"
+        );
+        assert_eq!(
+            flow_codes_after_rename, 0,
+            "changing email should delete verification flow-bound codes"
+        );
+        assert_eq!(
+            verify_flows_after_rename, 0,
+            "changing email should delete pending verification flows"
         );
 
         // Establish a live session and an active recovery code, record a password failure,
@@ -1105,7 +1170,49 @@ mod tests {
             !crate::identity_native::password::verify(
                 &backend.hash_permits,
                 "BrandNewSecretPassword!88".into(),
-                Some(phc2),
+                Some(phc2.clone()),
+            )
+            .await
+            .unwrap()
+        );
+
+        // Blank-password profile edit on a password-bearing account must preserve the existing
+        // password credential and keep live browser sessions alive.
+        let _live_sess = backend
+            .establish_browser_session(&created.id, "/", ORIGIN)
+            .await
+            .unwrap();
+        let active_before_blank = backend.active_session_ids(&created.id).await.unwrap();
+        assert_eq!(active_before_blank.len(), 1);
+        let profile_only = backend
+            .admin_update_identity(
+                &created.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "renamed@example.test".into(),
+                    email_verified: true,
+                    first_name: Some("UpdatedName".into()),
+                    last_name: Some("Person".into()),
+                    preferred_language: Some("de".into()),
+                    traits: serde_json::json!({}),
+                    new_password: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(profile_only.identity.has_password, Some(true));
+        assert_eq!(
+            backend.active_session_ids(&created.id).await.unwrap(),
+            active_before_blank,
+            "blank-password edit must not revoke live sessions"
+        );
+        let (phc_after_blank, ver_after_blank) = stored_password_hash(&db, &created.id).await;
+        assert_eq!(ver_after_blank, ver2);
+        assert!(
+            crate::identity_native::password::verify(
+                &backend.hash_permits,
+                "SecondRotatedPassword!99".into(),
+                Some(phc_after_blank),
             )
             .await
             .unwrap()
@@ -1178,6 +1285,56 @@ mod tests {
                 &backend.hash_permits,
                 "InitialOnboardPassword!77".into(),
                 Some(phc),
+            )
+            .await
+            .unwrap()
+        );
+
+        // Editing a never-verified self-registered account (e.g. setting an initial password while
+        // keeping email_verified = false) stamps admin_provisioned so verify_recovered preserves it.
+        let self_reg = store::create(
+            &db,
+            "selfreg-unv@example.test",
+            Some("Self"),
+            Some("Reg"),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("free email");
+        let edited = backend
+            .admin_update_identity(
+                &self_reg.id,
+                &crate::backend::identity::AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "selfreg-unv@example.test".into(),
+                    email_verified: false,
+                    first_name: Some("Self".into()),
+                    last_name: Some("Managed".into()),
+                    preferred_language: None,
+                    traits: serde_json::json!({}),
+                    new_password: Some("AdminEditedUnverified!55".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(edited.identity.is_admin_provisioned());
+        let (verified_self, self_reset) =
+            store::verify_recovered(&db, &self_reg.id, "selfreg-unv@example.test", false)
+                .await
+                .unwrap()
+                .expect("verified in place");
+        assert!(
+            self_reset.is_none(),
+            "admin-edited unverified account must not be wiped on verification"
+        );
+        assert_eq!(verified_self.id, self_reg.id);
+        let (phc_self, _) = stored_password_hash(&db, &self_reg.id).await;
+        assert!(
+            crate::identity_native::password::verify(
+                &backend.hash_permits,
+                "AdminEditedUnverified!55".into(),
+                Some(phc_self),
             )
             .await
             .unwrap()

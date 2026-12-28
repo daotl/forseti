@@ -311,7 +311,8 @@ pub(crate) fn verified_emails(identity: &Identity) -> Vec<String> {
     emails
 }
 
-/// A missing identity yields `(empty, false)`.
+/// A missing identity yields `(empty, false)`. The boolean is true when the identity
+/// must be spared by `DeleteReason::Prune` (previously verified or admin-provisioned).
 async fn identity_verified_state(
     identity: &IdentityImpl,
     id: &str,
@@ -320,7 +321,12 @@ async fn identity_verified_state(
         .admin_get_identity_full_optional(id)
         .await?
         .as_ref()
-        .map(|ident| (verified_emails(ident), ident.was_ever_verified()))
+        .map(|ident| {
+            (
+                verified_emails(ident),
+                ident.was_ever_verified() || ident.is_admin_provisioned(),
+            )
+        })
         .unwrap_or_default())
 }
 
@@ -368,10 +374,10 @@ pub async fn delete_identity(
             url: c.url,
         })
         .collect();
-    let (emails, ever_verified) = identity_verified_state(env.identity, id)
+    let (emails, protected_from_prune) = identity_verified_state(env.identity, id)
         .await
         .map_err(|e| DeleteError::Collect(CollectStep::Identity, e))?;
-    if reason == DeleteReason::Prune && (!emails.is_empty() || ever_verified) {
+    if reason == DeleteReason::Prune && (!emails.is_empty() || protected_from_prune) {
         return Err(DeleteError::Verified);
     }
 

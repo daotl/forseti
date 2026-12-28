@@ -339,6 +339,8 @@ pub(super) struct NewPasswordCredentialConfig {
 #[derive(Serialize)]
 pub(super) struct CreateIdentityBody<'a> {
     pub schema_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_admin: Option<Value>,
     pub traits: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifiable_addresses: Option<Vec<NewAddress<'a>>>,
