@@ -24,13 +24,25 @@ pub struct KratosBackend {
     pub(super) clients: Arc<KratosClients>,
     /// `[self].url` is https: Forseti's own cookies are `Secure`.
     pub(super) https: bool,
+    pub(super) password_min_length: usize,
+    pub(super) breach_check: Option<crate::password_policy::BreachCheck>,
 }
 
 impl KratosBackend {
     pub(crate) fn from_config(cfg: &AppConfig) -> Arc<KratosBackend> {
+        let password_min_length = cfg.identity.password_min_length.clamp(
+            crate::password_policy::MIN_LENGTH_FLOOR,
+            crate::password_policy::MAX_LENGTH,
+        );
+        let breach_check = cfg
+            .identity
+            .password_breach_check
+            .then(crate::password_policy::BreachCheck::new);
         Arc::new(KratosBackend {
             clients: KratosClients::from_config(cfg),
             https: cfg.self_.is_https(),
+            password_min_length,
+            breach_check,
         })
     }
 
@@ -220,6 +232,15 @@ impl IdentityBackend for KratosBackend {
         &self,
         input: &crate::backend::identity::AdminCreateIdentity,
     ) -> std::result::Result<Identity, crate::backend::identity::AdminIdentityError> {
+        if let Some(pw) = input.password.as_deref() {
+            crate::password_policy::check_admin_password(
+                pw,
+                &input.email,
+                self.password_min_length,
+                self.breach_check.as_ref(),
+            )
+            .await?;
+        }
         kratos::admin_create_identity(&self.clients, input).await
     }
 
@@ -231,6 +252,15 @@ impl IdentityBackend for KratosBackend {
         crate::backend::identity::AdminUpdateOutcome,
         crate::backend::identity::AdminIdentityError,
     > {
+        if let Some(pw) = input.new_password.as_deref() {
+            crate::password_policy::check_admin_password(
+                pw,
+                &input.email,
+                self.password_min_length,
+                self.breach_check.as_ref(),
+            )
+            .await?;
+        }
         kratos::admin_update_identity(&self.clients, id, input).await
     }
 
@@ -544,5 +574,103 @@ mod tests {
             ["ory_kratos_session=; HttpOnly; SameSite=Lax; Path=/; \
               Expires=Thu, 01 Jan 1970 00:00:00 GMT"]
         );
+    }
+
+    #[tokio::test]
+    async fn admin_password_writes_enforce_policy_and_breach_check_before_calling_kratos() {
+        use crate::backend::identity::{
+            AdminCreateIdentity, AdminIdentityError, AdminUpdateIdentity, AdminValidationError,
+        };
+        use crate::password_policy::BreachCheck;
+
+        // SHA-1("CorrectHorseBatteryStaple!99") prefix/suffix computed dynamically via stub.
+        let breached_pw = "CorrectHorseBatteryStaple!99";
+        let sha1 = hex::encode_upper(aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            breached_pw.as_bytes(),
+        ));
+        let suffix = sha1[5..].to_string();
+        let hibp_app = axum::Router::new().route(
+            "/range/{prefix}",
+            axum::routing::get(move || {
+                let line = format!("{suffix}:42\r\n");
+                async move { line }
+            }),
+        );
+        let hibp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hibp_base = format!("http://{}", hibp_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(hibp_listener, hibp_app).await.unwrap() });
+
+        // Point Kratos at an unreachable port so any HTTP call would fail as Backend, not Validation.
+        let mut backend = Arc::into_inner(crate::ory::test_kratos_backend(
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        ))
+        .unwrap();
+        backend.breach_check = Some(BreachCheck::at(hibp_base));
+
+        let create_with = |password: &str| AdminCreateIdentity {
+            schema_id: "default".into(),
+            email: "alice@example.com".into(),
+            email_verified: true,
+            first_name: None,
+            last_name: None,
+            preferred_language: None,
+            traits: serde_json::json!({ "email": "alice@example.com" }),
+            password: Some(password.into()),
+        };
+
+        assert!(matches!(
+            backend.admin_create_identity(&create_with("short")).await,
+            Err(AdminIdentityError::Validation(
+                AdminValidationError::PasswordTooShort {
+                    min_length: 15,
+                    actual_length: 5,
+                }
+            ))
+        ));
+        assert!(matches!(
+            backend
+                .admin_create_identity(&create_with("alice@example.com1"))
+                .await,
+            Err(AdminIdentityError::Validation(
+                AdminValidationError::PasswordTooSimilar
+            ))
+        ));
+        assert!(matches!(
+            backend
+                .admin_create_identity(&create_with(breached_pw))
+                .await,
+            Err(AdminIdentityError::Validation(
+                AdminValidationError::PasswordBreached
+            ))
+        ));
+
+        let update_with = |password: &str| AdminUpdateIdentity {
+            schema_id: None,
+            email: "alice@example.com".into(),
+            email_verified: true,
+            first_name: None,
+            last_name: None,
+            preferred_language: None,
+            traits: serde_json::json!({ "email": "alice@example.com" }),
+            new_password: Some(password.into()),
+        };
+        assert!(matches!(
+            backend
+                .admin_update_identity("id-1", &update_with("too-short"))
+                .await,
+            Err(AdminIdentityError::Validation(
+                AdminValidationError::PasswordTooShort { .. }
+            ))
+        ));
+        assert!(matches!(
+            backend
+                .admin_update_identity("id-1", &update_with(breached_pw))
+                .await,
+            Err(AdminIdentityError::Validation(
+                AdminValidationError::PasswordBreached
+            ))
+        ));
     }
 }

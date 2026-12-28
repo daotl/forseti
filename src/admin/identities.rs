@@ -2641,6 +2641,255 @@ mod tests {
                 .any(|e| e == &format!("DELETE /admin/identities/{ID}/sessions"))
         );
     }
+
+    #[tokio::test]
+    async fn kratos_update_partial_revocation_patch_and_error_paths_are_flashed_and_audited() {
+        struct UpdateStubCfg {
+            put_status: StatusCode,
+            session_delete_status: StatusCode,
+            patch_status: StatusCode,
+            oauth_delete_status: StatusCode,
+        }
+
+        async fn run_case(cfg_in: UpdateStubCfg, password: &str) -> (AppState, Log, Response) {
+            let log: Log = Arc::default();
+            let seen = log.clone();
+            let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+                let seen = seen.clone();
+                let put_status = cfg_in.put_status;
+                let session_delete_status = cfg_in.session_delete_status;
+                let patch_status = cfg_in.patch_status;
+                let oauth_delete_status = cfg_in.oauth_delete_status;
+                async move {
+                    seen.lock().unwrap().push(format!("{method} {uri}"));
+                    let identity = format!("/admin/identities/{ID}");
+                    let sessions = format!("/admin/identities/{ID}/sessions");
+                    if method == Method::GET && uri.path() == "/schemas" {
+                        return axum::Json(serde_json::json!([{"id": "default", "schema": {}}]))
+                            .into_response();
+                    }
+                    if method == Method::GET && uri.path() == identity {
+                        return axum::Json(serde_json::json!({
+                            "id": ID,
+                            "schema_id": "default",
+                            "schema_url": "",
+                            "state": "active",
+                            "traits": {"email": "t@x.test"},
+                            "verifiable_addresses": [{
+                                "id": "va-1",
+                                "value": "t@x.test",
+                                "via": "email",
+                                "status": "pending",
+                                "verified": false
+                            }]
+                        }))
+                        .into_response();
+                    }
+                    if method == Method::PUT && uri.path() == identity {
+                        if put_status != StatusCode::OK {
+                            return (put_status, "{}").into_response();
+                        }
+                        return axum::Json(serde_json::json!({
+                            "id": ID,
+                            "schema_id": "default",
+                            "schema_url": "",
+                            "state": "active",
+                            "traits": {"email": "t@x.test"},
+                            "verifiable_addresses": [{
+                                "id": "va-1",
+                                "value": "t@x.test",
+                                "via": "email",
+                                "status": "pending",
+                                "verified": false
+                            }]
+                        }))
+                        .into_response();
+                    }
+                    if method == Method::DELETE && uri.path() == sessions {
+                        return session_delete_status.into_response();
+                    }
+                    if method == Method::PATCH && uri.path() == identity {
+                        if patch_status != StatusCode::OK {
+                            return (patch_status, "{}").into_response();
+                        }
+                        return axum::Json(serde_json::json!({
+                            "id": ID,
+                            "schema_id": "default",
+                            "schema_url": "",
+                            "state": "active",
+                            "traits": {"email": "t@x.test"},
+                            "verifiable_addresses": [{
+                                "id": "va-1",
+                                "value": "t@x.test",
+                                "via": "email",
+                                "status": "completed",
+                                "verified": true
+                            }]
+                        }))
+                        .into_response();
+                    }
+                    if method == Method::DELETE && uri.path().starts_with("/admin/oauth2/auth/") {
+                        return oauth_delete_status.into_response();
+                    }
+                    axum::Json(serde_json::json!([])).into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let mut cfg = crate::config::AppConfig::test_fixture();
+            cfg.admin.allowed_emails = vec![EMAIL.into()];
+            #[cfg(feature = "oauth-ory")]
+            {
+                cfg.hydra.admin_url = base.clone();
+            }
+            let db = crate::db::test_pool().await;
+            let identity = crate::ory::test_kratos_backend(&base, &base);
+            let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
+            #[cfg(feature = "oauth-ory")]
+            plant_op_session(&state).await;
+
+            let resp = as_admin(
+                &state,
+                Request::post(format!("/admin/identities/{ID}/edit"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={CSRF}&email=t%40x.test&email_verified=1&password={password}"
+                    )))
+                    .unwrap(),
+            )
+            .await;
+            (state, log, resp)
+        }
+
+        async fn follow_flash(state: &AppState, resp: Response) -> String {
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let cookie = resp
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+            let loc = resp.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let show = as_admin(
+                state,
+                Request::get(loc)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            text(show).await
+        }
+
+        let valid_pw = "ValidLongResetPassword!99";
+
+        // 1. Kratos post-PUT session revocation fails -> sessions_revoked: false + partial-end flash.
+        let (state, _, resp) = run_case(
+            UpdateStubCfg {
+                put_status: StatusCode::OK,
+                session_delete_status: StatusCode::INTERNAL_SERVER_ERROR,
+                patch_status: StatusCode::OK,
+                oauth_delete_status: StatusCode::NO_CONTENT,
+            },
+            valid_pw,
+        )
+        .await;
+        let page = follow_flash(&state, resp).await;
+        assert!(page.contains("Some sessions could not be ended."), "{page}");
+        let audits =
+            audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_PASSWORD_SET).await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["sessions_revoked"], false);
+
+        // 2. Hydra OAuth revocation fails -> op_sessions_revoked: false + partial-end flash.
+        #[cfg(feature = "oauth-ory")]
+        {
+            let (state, _, resp) = run_case(
+                UpdateStubCfg {
+                    put_status: StatusCode::OK,
+                    session_delete_status: StatusCode::NO_CONTENT,
+                    patch_status: StatusCode::OK,
+                    oauth_delete_status: StatusCode::INTERNAL_SERVER_ERROR,
+                },
+                valid_pw,
+            )
+            .await;
+            let page = follow_flash(&state, resp).await;
+            assert!(page.contains("Some sessions could not be ended."), "{page}");
+            let audits =
+                audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_PASSWORD_SET).await;
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0]["op_sessions_revoked"], false);
+        }
+
+        // 3. Kratos verification PATCH fails -> verification warning appended to flash.
+        let (state, _, resp) = run_case(
+            UpdateStubCfg {
+                put_status: StatusCode::OK,
+                session_delete_status: StatusCode::NO_CONTENT,
+                patch_status: StatusCode::INTERNAL_SERVER_ERROR,
+                oauth_delete_status: StatusCode::NO_CONTENT,
+            },
+            valid_pw,
+        )
+        .await;
+        let page = follow_flash(&state, resp).await;
+        assert!(
+            page.contains("Email verification status could not be updated."),
+            "{page}"
+        );
+
+        // 4. Kratos PUT fails while setting password -> failed critical audit row + no password echo.
+        let (state, _, resp) = run_case(
+            UpdateStubCfg {
+                put_status: StatusCode::INTERNAL_SERVER_ERROR,
+                session_delete_status: StatusCode::NO_CONTENT,
+                patch_status: StatusCode::OK,
+                oauth_delete_status: StatusCode::NO_CONTENT,
+            },
+            valid_pw,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = text(resp).await;
+        assert!(html.contains("Could not update identity"), "{html}");
+        assert!(!html.contains(valid_pw), "password echoed in HTML!");
+        let audits =
+            audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_PASSWORD_SET).await;
+        assert_eq!(audits.len(), 1);
+        assert!(audits[0]["error"].is_string(), "{}", audits[0]);
+        assert!(!audits[0].to_string().contains(valid_pw));
+
+        // 5. Weak password rejected locally before calling Kratos PUT (never echoes password).
+        let weak_pw = "short123";
+        let (_, log, resp) = run_case(
+            UpdateStubCfg {
+                put_status: StatusCode::OK,
+                session_delete_status: StatusCode::NO_CONTENT,
+                patch_status: StatusCode::OK,
+                oauth_delete_status: StatusCode::NO_CONTENT,
+            },
+            weak_pw,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = text(resp).await;
+        assert!(html.contains("at least 15 characters"), "{html}");
+        assert!(!html.contains(weak_pw), "weak password echoed in HTML!");
+        assert!(
+            !log.lock().unwrap().iter().any(|e| e.starts_with("PUT ")),
+            "weak password must be rejected before PUT: {log:?}"
+        );
+    }
 }
 
 #[cfg(test)]

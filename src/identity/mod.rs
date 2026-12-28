@@ -376,6 +376,9 @@ pub async fn prune_unverified(
 /// are ignored too: they're typically API-only identities (or test
 /// fixtures) that have no concept of "verified".
 fn should_prune(ident: &crate::backend::identity::Identity, cutoff: DateTime<Utc>) -> bool {
+    if ident.was_ever_verified() {
+        return false;
+    }
     // `created_at` is an ISO-8601 string; an unparseable timestamp is
     // suspicious enough that we skip rather than delete.
     let Some(created_at_str) = ident.created_at.as_deref() else {
@@ -574,6 +577,96 @@ mod tests {
             Some(vec![addr("a@example.com", false), garbled]),
         );
         assert!(should_prune(&id, cutoff()));
+    }
+
+    #[test]
+    fn should_not_prune_established_account_toggled_unverified() {
+        let mut native_unverified = ident(
+            Some("2025-01-01T00:00:00Z"),
+            Some(vec![addr("a@example.com", false)]),
+        );
+        native_unverified.ever_verified = Some(true);
+        assert!(!should_prune(&native_unverified, cutoff()));
+
+        let mut kratos_marked = ident(
+            Some("2025-01-01T00:00:00Z"),
+            Some(vec![addr("a@example.com", false)]),
+        );
+        kratos_marked.metadata_admin = Some(serde_json::json!({
+            crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED: true
+        }));
+        assert!(!should_prune(&kratos_marked, cutoff()));
+
+        let historical_verified_at = VerifiableAddress {
+            verified_at: Some("2025-02-01T00:00:00Z".to_string()),
+            ..addr("a@example.com", false)
+        };
+        let with_hist = ident(
+            Some("2025-01-01T00:00:00Z"),
+            Some(vec![historical_verified_at]),
+        );
+        assert!(!should_prune(&with_hist, cutoff()));
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn prune_spares_established_native_identity_unverified_by_admin() {
+        use crate::backend::identity::AdminUpdateIdentity;
+
+        let db = crate::db::test_pool().await;
+        let backend = IdentityImpl::for_test(&db);
+        let oauth = crate::backend::build_oauth(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        let id = plant_native(&db, 1, "2025-01-01T00:00:00Z", true)
+            .await
+            .unwrap()
+            .remove(0);
+        let email = format!("{id}@example.test");
+        backend
+            .admin_update_identity(
+                &id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: email.clone(),
+                    email_verified: false,
+                    first_name: None,
+                    last_name: None,
+                    preferred_language: None,
+                    traits: serde_json::json!({ "email": email }),
+                    new_password: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let key_path =
+            std::env::temp_dir().join(format!("forseti-prune-{}.pem", uuid::Uuid::new_v4()));
+        let signing_key = crate::webhook::SigningKey::load_or_generate(
+            &key_path,
+            crate::config::WebhookSigningAlg::EdDsa,
+        )
+        .expect("signing key");
+        let env = DeleteEnv {
+            db: &db,
+            identity: &backend,
+            oauth: &oauth,
+            signing_key: &signing_key,
+            self_url: "http://localhost:3000",
+            issuer: "http://localhost:3000",
+        };
+        let outcome = prune_unverified(&env, 0, Some(&id)).await.unwrap();
+        let _ = std::fs::remove_file(&key_path);
+        assert_eq!(outcome.deleted, 0);
+        assert!(
+            backend
+                .admin_get_identity_optional(&id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[cfg(all(feature = "identity-native", feature = "oauth-native"))]

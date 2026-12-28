@@ -418,6 +418,7 @@ fn fixture_identity(configs: bool) -> Identity {
         sole_sign_in_is_oidc: None,
         has_second_factor: None,
         has_password: None,
+        ever_verified: None,
     }
 }
 
@@ -679,13 +680,10 @@ async fn get_flow_maps_statuses_per_kind() {
         reply(500, "boom"),
     ])
     .await;
-    let c = crate::ory::KratosBackend {
-        clients: Arc::new(KratosClients::new(
-            &stub.clients.kratos_public.base,
-            &stub.clients.kratos_admin.base,
-        )),
-        https: false,
-    };
+    let c = crate::ory::test_kratos_backend(
+        &stub.clients.kratos_public.base,
+        &stub.clients.kratos_admin.base,
+    );
     assert!(matches!(
         c.resolve_flow(FlowKind::Login, None, "c=1").await,
         FlowOutcome::Init
@@ -1283,13 +1281,10 @@ fn unverified_page(first: usize, count: usize) -> String {
 }
 
 async fn prune_walk(stub: &Stub) -> crate::identity::PruneCandidates {
-    let backend = crate::ory::KratosBackend {
-        clients: Arc::new(KratosClients::new(
-            &stub.clients.kratos_public.base,
-            &stub.clients.kratos_admin.base,
-        )),
-        https: false,
-    };
+    let backend = crate::ory::test_kratos_backend(
+        &stub.clients.kratos_public.base,
+        &stub.clients.kratos_admin.base,
+    );
     let cutoff = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
@@ -1481,13 +1476,10 @@ async fn delete_identity_and_create_identity() {
             .await
             .is_err()
     );
-    let backend = crate::ory::KratosBackend {
-        clients: Arc::new(KratosClients::new(
-            &stub.clients.kratos_public.base,
-            &stub.clients.kratos_admin.base,
-        )),
-        https: false,
-    };
+    let backend = crate::ory::test_kratos_backend(
+        &stub.clients.kratos_public.base,
+        &stub.clients.kratos_admin.base,
+    );
     assert_eq!(
         crate::ory::create_unverified_test_identity(&backend, "p@x.y")
             .await
@@ -1597,6 +1589,8 @@ async fn schema_documents_follow_relative_next_on_configured_endpoint() {
     let backend = KratosBackend {
         clients: Arc::new(stub.clients),
         https: false,
+        password_min_length: crate::config::IdentityConfig::default().password_min_length,
+        breach_check: None,
     };
     backend
         .warn_on_profile_schema_mismatch(&cfg)
@@ -2406,7 +2400,6 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
         ok(after_patch_verified),
         // Call 2: update with password + flip verified (PATCH fails after PUT -> still revokes sessions & succeeds with warning flag)
         ok(current),
-        no_content(),
         ok(after_put_unverified),
         no_content(),
         reply(500, "{}"),
@@ -2416,7 +2409,6 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
         reply(500, "{}"),
         // Call 4: password PUT returns 200 with truncated/invalid JSON -> still revokes sessions & recovers via GET
         ok(current),
-        no_content(),
         ok("{truncated"),
         no_content(),
         ok(after_put_unverified),
@@ -2481,24 +2473,141 @@ async fn admin_update_identity_round_trips_metadata_patches_verification_and_rev
     seen[2].assert_json(
         r#"[{"op":"replace","path":"/verifiable_addresses/0/verified","value":true},{"op":"replace","path":"/verifiable_addresses/0/status","value":"completed"}]"#,
     );
-    // Call 2: GET, DELETE sessions, PUT with credentials, DELETE sessions BEFORE PATCH
+    // Call 2: GET, PUT with credentials (no pre-PUT revoke), DELETE sessions BEFORE PATCH
     seen[3].assert("GET", "/adm/admin/identities/i1", None);
-    seen[4].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
-    seen[5].assert("PUT", "/adm/admin/identities/i1", None);
-    seen[5].assert_json(
+    seen[4].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[4].assert_json(
         r#"{"external_id":"ext-7","metadata_admin":{"forgejo_aud":"u:1"},"metadata_public":{"tier":"pro"},"schema_id":"default","state":"active","traits":{"email":"a@example.com","name":{"first":"Ada"},"username":"alice","department":"sec"},"credentials":{"password":{"config":{"password":"NewStrongPassword!42"}}}}"#,
     );
-    seen[6].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
-    seen[7].assert("PATCH", "/adm/admin/identities/i1", None);
+    seen[5].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+    seen[6].assert("PATCH", "/adm/admin/identities/i1", None);
     // Call 3: profile-only GET, PUT, PATCH (500 -> partial success)
-    seen[8].assert("GET", "/adm/admin/identities/i1", None);
-    seen[9].assert("PUT", "/adm/admin/identities/i1", None);
-    seen[10].assert("PATCH", "/adm/admin/identities/i1", None);
+    seen[7].assert("GET", "/adm/admin/identities/i1", None);
+    seen[8].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[9].assert("PATCH", "/adm/admin/identities/i1", None);
     // Call 4: accepted PUT with decode error still revokes sessions, recovers via GET, and PATCHes
-    seen[11].assert("GET", "/adm/admin/identities/i1", None);
+    seen[10].assert("GET", "/adm/admin/identities/i1", None);
+    seen[11].assert("PUT", "/adm/admin/identities/i1", None);
     seen[12].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
-    seen[13].assert("PUT", "/adm/admin/identities/i1", None);
-    seen[14].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
-    seen[15].assert("GET", "/adm/admin/identities/i1", None);
-    seen[16].assert("PATCH", "/adm/admin/identities/i1", None);
+    seen[13].assert("GET", "/adm/admin/identities/i1", None);
+    seen[14].assert("PATCH", "/adm/admin/identities/i1", None);
+}
+
+#[tokio::test]
+async fn admin_update_identity_handles_rejected_put_revoke_failure_unmatched_addr_and_unverify_marker()
+ {
+    use crate::backend::identity::{AdminIdentityError, AdminUpdateIdentity};
+
+    let verified_current = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "metadata_admin": {"forgejo_aud": "u:1"},
+        "traits": {"email": "a@example.com"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": true, "via": "email", "status": "completed"}]
+    }"#;
+    let after_put_no_addrs = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "traits": {"email": "a@example.com"},
+        "verifiable_addresses": []
+    }"#;
+    let after_patch_unverified = r#"{
+        "id": "i1",
+        "schema_id": "default",
+        "schema_url": "",
+        "state": "active",
+        "metadata_admin": {"forgejo_aud": "u:1", "forseti_ever_verified": true},
+        "traits": {"email": "a@example.com"},
+        "verifiable_addresses": [{"id": "va-1", "value": "a@example.com", "verified": false, "via": "email", "status": "pending"}]
+    }"#;
+
+    let stub = Stub::new(vec![
+        // Case 1: rejected PUT (400) with new_password must NOT revoke sessions
+        ok(verified_current),
+        reply(
+            400,
+            r#"{"error":{"code":400,"message":"Bad Request","reason":"additionalProperties not allowed"}}"#,
+        ),
+        // Case 2: rejected PUT (409) with new_password must NOT revoke sessions
+        ok(verified_current),
+        reply(409, ERROR_CONFLICT),
+        // Case 3: post-PUT session revocation fails (500) -> sessions_revoked = false
+        ok(verified_current),
+        ok(verified_current),
+        reply(500, "{}"),
+        // Case 4: email_verified = true when no verifiable_addresses entry matches -> verification_update_failed = true
+        ok(after_put_no_addrs),
+        ok(after_put_no_addrs),
+        // Case 5: unverifying a previously verified identity stamps metadata_admin.forseti_ever_verified = true
+        ok(verified_current),
+        ok(verified_current),
+        ok(after_patch_unverified),
+    ])
+    .await;
+    let c = &stub.clients;
+
+    let with_pw = AdminUpdateIdentity {
+        schema_id: None,
+        email: "a@example.com".into(),
+        email_verified: true,
+        first_name: None,
+        last_name: None,
+        preferred_language: None,
+        traits: serde_json::json!({"email": "a@example.com"}),
+        new_password: Some("AnotherStrongPassword!42".into()),
+    };
+    assert!(matches!(
+        admin_update_identity(c, "i1", &with_pw).await,
+        Err(AdminIdentityError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        admin_update_identity(c, "i1", &with_pw).await,
+        Err(AdminIdentityError::EmailTaken)
+    ));
+
+    let failed_revoke = admin_update_identity(c, "i1", &with_pw).await.unwrap();
+    assert!(!failed_revoke.sessions_revoked);
+    assert!(!failed_revoke.verification_update_failed);
+
+    let no_addr = AdminUpdateIdentity {
+        new_password: None,
+        ..with_pw.clone()
+    };
+    let unmatched = admin_update_identity(c, "i1", &no_addr).await.unwrap();
+    assert!(unmatched.sessions_revoked);
+    assert!(unmatched.verification_update_failed);
+
+    let unverify = AdminUpdateIdentity {
+        email_verified: false,
+        new_password: None,
+        ..with_pw
+    };
+    let unverified = admin_update_identity(c, "i1", &unverify).await.unwrap();
+    assert!(!unverified.verification_update_failed);
+    assert!(unverified.identity.was_ever_verified());
+
+    let seen = stub.seen();
+    // Cases 1 & 2: only GET + PUT each, zero DELETE /sessions
+    seen[0].assert("GET", "/adm/admin/identities/i1", None);
+    seen[1].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[2].assert("GET", "/adm/admin/identities/i1", None);
+    seen[3].assert("PUT", "/adm/admin/identities/i1", None);
+    // Case 3: GET, PUT, failed post-PUT DELETE /sessions
+    seen[4].assert("GET", "/adm/admin/identities/i1", None);
+    seen[5].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[6].assert("DELETE", "/adm/admin/identities/i1/sessions", None);
+    // Case 4: GET, PUT (no PATCH because no matching verifiable address)
+    seen[7].assert("GET", "/adm/admin/identities/i1", None);
+    seen[8].assert("PUT", "/adm/admin/identities/i1", None);
+    // Case 5: GET, PUT stamps forseti_ever_verified while preserving existing metadata_admin keys, PATCH unverified
+    seen[9].assert("GET", "/adm/admin/identities/i1", None);
+    seen[10].assert("PUT", "/adm/admin/identities/i1", None);
+    seen[10].assert_json(
+        r#"{"metadata_admin":{"forgejo_aud":"u:1","forseti_ever_verified":true},"schema_id":"default","state":"active","traits":{"email":"a@example.com"}}"#,
+    );
+    seen[11].assert("PATCH", "/adm/admin/identities/i1", None);
 }

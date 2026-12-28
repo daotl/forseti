@@ -308,6 +308,8 @@ pub(crate) fn test_kratos_backend(public: &str, admin: &str) -> Arc<KratosBacken
     Arc::new(KratosBackend {
         clients: Arc::new(KratosClients::new(public, admin)),
         https: false,
+        password_min_length: crate::config::IdentityConfig::default().password_min_length,
+        breach_check: None,
     })
 }
 

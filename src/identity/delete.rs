@@ -311,16 +311,16 @@ pub(crate) fn verified_emails(identity: &Identity) -> Vec<String> {
     emails
 }
 
-/// A missing identity yields an empty set.
-async fn identity_verified_emails(
+/// A missing identity yields `(empty, false)`.
+async fn identity_verified_state(
     identity: &IdentityImpl,
     id: &str,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, bool)> {
     Ok(identity
         .admin_get_identity_full_optional(id)
         .await?
         .as_ref()
-        .map(verified_emails)
+        .map(|ident| (verified_emails(ident), ident.was_ever_verified()))
         .unwrap_or_default())
 }
 
@@ -368,10 +368,10 @@ pub async fn delete_identity(
             url: c.url,
         })
         .collect();
-    let emails = identity_verified_emails(env.identity, id)
+    let (emails, ever_verified) = identity_verified_state(env.identity, id)
         .await
         .map_err(|e| DeleteError::Collect(CollectStep::Identity, e))?;
-    if reason == DeleteReason::Prune && !emails.is_empty() {
+    if reason == DeleteReason::Prune && (!emails.is_empty() || ever_verified) {
         return Err(DeleteError::Verified);
     }
 

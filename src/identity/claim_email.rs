@@ -131,14 +131,16 @@ async fn claim_post(
             Vec::new()
         });
     let unverified = identities.iter().find(|i| {
-        i.verifiable_addresses
-            .as_ref()
-            .map(|addrs| {
-                addrs
-                    .iter()
-                    .any(|a| a.value.to_lowercase() == email && !a.verified)
-            })
-            .unwrap_or(false)
+        !i.was_ever_verified()
+            && !i.is_admin_provisioned()
+            && i.verifiable_addresses
+                .as_ref()
+                .map(|addrs| {
+                    addrs
+                        .iter()
+                        .any(|a| a.value.to_lowercase() == email && !a.verified)
+                })
+                .unwrap_or(false)
     });
     let token = match unverified {
         // Over the per-recipient quota: fall through to the decoy branch
@@ -491,12 +493,7 @@ fn claim_gate(
         .and_then(|t| t.get("email").and_then(|v| v.as_str()))
         .unwrap_or_default()
         .to_string();
-    let any_verified = identity
-        .verifiable_addresses
-        .iter()
-        .flatten()
-        .any(|a| a.verified);
-    if any_verified || is_admin(&email) {
+    if identity.was_ever_verified() || identity.is_admin_provisioned() || is_admin(&email) {
         ClaimGate::Refuse
     } else {
         ClaimGate::Proceed { email }
@@ -632,6 +629,25 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn ever_verified_or_admin_provisioned_identity_is_refused() {
+        let mut native_prev = identity("user@example.com", false);
+        native_prev.ever_verified = Some(true);
+        assert_eq!(claim_gate(Ok(Some(native_prev)), admin), ClaimGate::Refuse);
+
+        let mut kratos_prev = identity("user@example.com", false);
+        kratos_prev.metadata_admin = Some(serde_json::json!({
+            crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED: true
+        }));
+        assert_eq!(claim_gate(Ok(Some(kratos_prev)), admin), ClaimGate::Refuse);
+
+        let mut admin_prov = identity("user@example.com", false);
+        admin_prov.metadata_admin = Some(serde_json::json!({
+            crate::backend::identity::METADATA_ADMIN_PROVISIONED: true
+        }));
+        assert_eq!(claim_gate(Ok(Some(admin_prov)), admin), ClaimGate::Refuse);
+    }
 }
 
 #[cfg(all(test, feature = "identity-native"))]
@@ -722,7 +738,10 @@ mod registration_closed_tests {
         let unverify = async {
             Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
                 diesel::update(identities::table)
-                    .set(identities::email_verified_at.eq(None::<String>))
+                    .set((
+                        identities::email_verified_at.eq(None::<String>),
+                        identities::first_verified_at.eq(None::<String>),
+                    ))
                     .execute(c)
             })?)
         };
@@ -742,6 +761,58 @@ mod registration_closed_tests {
         .await;
         let released = "/registration?prefill_email=old%40x.test";
         assert_eq!(answer, (StatusCode::SEE_OTHER, Some(released.to_string())));
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn claim_refuses_established_identity_unverified_by_admin() {
+        use crate::backend::IdentityBackend as _;
+        use crate::backend::identity::AdminUpdateIdentity;
+        use crate::flash::{SecretReveal, store_secret_reveal};
+
+        let db = crate::db::test_pool().await;
+        let backend = crate::backend::IdentityImpl::for_test(&db);
+        let identity = backend
+            .admin_create_identity_verified("default", "est@x.test", "A", "B")
+            .await
+            .unwrap()
+            .expect("the address is free");
+        backend
+            .admin_update_identity(
+                &identity.id,
+                &AdminUpdateIdentity {
+                    schema_id: None,
+                    email: "est@x.test".into(),
+                    email_verified: false,
+                    first_name: Some("A".into()),
+                    last_name: Some("B".into()),
+                    preferred_language: None,
+                    traits: serde_json::json!({ "email": "est@x.test" }),
+                    new_password: None,
+                },
+            )
+            .await
+            .unwrap();
+        let reveal = SecretReveal::ClaimEmailCode {
+            code: "ABCDEFGH".into(),
+            identity_id: identity.id.clone(),
+        };
+        let token = store_secret_reveal(&db, 60, reveal).await.unwrap();
+        let answer = send(
+            &app_on(db.clone(), true),
+            Request::post("/claim-email/confirm"),
+            &format!("_csrf=tok&token={token}&code=ABCD-EFGH"),
+        )
+        .await;
+        assert_eq!(answer.0, StatusCode::OK, "must refuse without deleting");
+        assert!(
+            backend
+                .admin_get_identity_optional(&identity.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "established account must survive /claim-email"
+        );
     }
 
     #[tokio::test]

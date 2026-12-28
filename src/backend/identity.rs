@@ -146,7 +146,19 @@ pub struct Identity {
     /// Whether the identity has a password, as the backend judges it. `None` when it was read
     /// without its credentials.
     pub has_password: Option<bool>,
+    /// Whether the identity has ever held a verified email address, as the backend records it
+    /// (Native's `first_verified_at.is_some()`). `None` when the backend does not expose a
+    /// dedicated column; callers should use [`Identity::was_ever_verified`].
+    pub ever_verified: Option<bool>,
 }
+
+/// `metadata_admin` boolean marker stamped when an established Kratos identity is unverified by
+/// an admin so `unverified-prune` and `/claim-email` never treat it as a never-verified squatter.
+pub(crate) const METADATA_ADMIN_EVER_VERIFIED: &str = "forseti_ever_verified";
+
+/// `metadata_admin` boolean marker stamped when an admin creates an unverified Native identity so
+/// `/verification` and `/claim-email` never treat it as an unauthenticated self-registration.
+pub(crate) const METADATA_ADMIN_PROVISIONED: &str = "forseti_admin_provisioned";
 
 /// What an admin second-factor reset deleted, per kind.
 #[derive(Debug, Default, PartialEq)]
@@ -422,6 +434,37 @@ impl Identity {
     pub(crate) fn metadata_admin_has_key(&self, key: &str) -> bool {
         metadata_has_key(self.metadata_admin.as_ref(), key)
     }
+
+    /// True when the identity is known to have been verified at least once (currently verified,
+    /// Native's `first_verified_at`, a historical `verified_at` timestamp, or the Kratos
+    /// `metadata_admin.forseti_ever_verified` marker).
+    pub(crate) fn was_ever_verified(&self) -> bool {
+        if self.ever_verified == Some(true) {
+            return true;
+        }
+        if self
+            .verifiable_addresses
+            .iter()
+            .flatten()
+            .any(|a| a.verified || a.verified_at.is_some())
+        {
+            return true;
+        }
+        self.metadata_admin
+            .as_ref()
+            .and_then(|m| m.get(METADATA_ADMIN_EVER_VERIFIED))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// True when the identity carries the admin-provisioned marker in `metadata_admin`.
+    pub(crate) fn is_admin_provisioned(&self) -> bool {
+        self.metadata_admin
+            .as_ref()
+            .and_then(|m| m.get(METADATA_ADMIN_PROVISIONED))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 impl Session {
@@ -558,15 +601,17 @@ pub struct AdminUpdateOutcome {
     pub verification_update_failed: bool,
 }
 
-/// Structured validation failures emitted by the Native backend so the admin UI
+/// Structured validation failures emitted by admin identity create/update flows so the UI
 /// can render them in the operator's locale.
-#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminValidationError {
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     InvalidEmail,
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     NameTooLong {
         max: usize,
     },
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     UnsupportedLanguage(String),
     PasswordTooShort {
         min_length: usize,
@@ -610,7 +655,6 @@ impl std::fmt::Display for AdminValidationError {
 #[derive(Debug)]
 pub enum AdminIdentityError {
     EmailTaken,
-    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     Validation(AdminValidationError),
     #[cfg_attr(not(feature = "identity-ory"), allow(dead_code))]
     InvalidInput(String),

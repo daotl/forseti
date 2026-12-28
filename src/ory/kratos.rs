@@ -845,10 +845,32 @@ pub async fn admin_create_identity(
         .map(Identity::from)
 }
 
+/// Stamp a boolean key into a Kratos `metadata_admin` wire value, preserving all other keys
+/// and creating the object when `metadata_admin` is absent or `null`.
+fn stamp_metadata_admin_bool(
+    current: Option<Option<serde_json::Value>>,
+    key: &str,
+    value: bool,
+) -> Option<Option<serde_json::Value>> {
+    match current {
+        Some(Some(serde_json::Value::Object(mut map))) => {
+            map.insert(key.to_string(), serde_json::Value::Bool(value));
+            Some(Some(serde_json::Value::Object(map)))
+        }
+        None | Some(None) => {
+            let mut map = serde_json::Map::new();
+            map.insert(key.to_string(), serde_json::Value::Bool(value));
+            Some(Some(serde_json::Value::Object(map)))
+        }
+        other => other,
+    }
+}
+
 /// Admin UI identity update: round-trips metadata, state, and schema; updates traits and
-/// optional password (revoking sessions before and immediately after PUT); patches
-/// `verifiable_addresses` when the resulting email verification flag differs from the
-/// requested state.
+/// optional password (revoking sessions immediately after PUT); stamps
+/// `metadata_admin.forseti_ever_verified` when unverifying a previously verified identity;
+/// and patches `verifiable_addresses` when the resulting email verification flag differs
+/// from the requested state.
 pub async fn admin_update_identity(
     clients: &KratosClients,
     id: &str,
@@ -864,11 +886,11 @@ pub async fn admin_update_identity(
         }
     };
     let setting_password = input.new_password.is_some();
-    if setting_password {
-        admin_revoke_identity_sessions(clients, id)
-            .await
-            .map_err(AdminIdentityError::Backend)?;
-    }
+    let was_verified = current
+        .verifiable_addresses
+        .iter()
+        .flatten()
+        .any(|a| a.verified || a.verified_at.is_some());
     let state = current
         .state
         .map_or(IdentityState::Active, IdentityState::from);
@@ -903,6 +925,13 @@ pub async fn admin_update_identity(
         ..Default::default()
     };
     let mut body = update_body(current, state, input.traits.clone());
+    if was_verified && !input.email_verified {
+        body.metadata_admin = stamp_metadata_admin_bool(
+            body.metadata_admin,
+            crate::backend::identity::METADATA_ADMIN_EVER_VERIFIED,
+            true,
+        );
+    }
     body.schema_id = schema_id;
     body.credentials = password_credentials(input.new_password.as_deref());
     let req = clients
@@ -1019,6 +1048,7 @@ pub async fn admin_update_identity(
                 id,
                 "kratos admin update_identity: no matching verifiable email address on identity to mark verified"
             );
+            verification_update_failed = true;
         }
         _ => {}
     }

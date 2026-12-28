@@ -322,7 +322,11 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
             status: if verified { "completed" } else { "pending" }.to_string(),
             verified,
             verified_at: row.email_verified_at,
-            created_at: Some(row.created_at.clone()),
+            created_at: Some(if verified {
+                row.created_at.clone()
+            } else {
+                row.updated_at.clone()
+            }),
             updated_at: Some(row.updated_at.clone()),
         }]),
         recovery_addresses: Some(vec![RecoveryAddress {
@@ -337,6 +341,7 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
         sole_sign_in_is_oidc: None,
         has_second_factor: Some(has_second_factor),
         has_password: Some(has_password),
+        ever_verified: Some(row.first_verified_at.is_some()),
         id: row.id,
         created_at: Some(row.created_at),
         updated_at: Some(row.updated_at),
@@ -1172,6 +1177,14 @@ pub(super) async fn admin_create(db: &DbPool, write: AdminWrite<'_>) -> Result<O
         write.verified,
     );
     row.preferred_language = write.preferred_language.map(str::to_string);
+    if !write.verified {
+        row.metadata_admin = Some(
+            serde_json::json!({
+                crate::backend::identity::METADATA_ADMIN_PROVISIONED: true
+            })
+            .to_string(),
+        );
+    }
     let now = row.created_at.clone();
     let insert = row.clone();
     let config = write.password_config.map(str::to_string);
@@ -1821,7 +1834,16 @@ pub(super) async fn verify_recovered(
                 return Ok(None);
             }
             let old = target.select(IdentityRow::as_select()).first(c)?;
-            if old.first_verified_at.is_some() {
+            let admin_provisioned = old
+                .metadata_admin
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| {
+                    v.get(crate::backend::identity::METADATA_ADMIN_PROVISIONED)
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .unwrap_or(false);
+            if old.first_verified_at.is_some() || admin_provisioned {
                 if end_sessions {
                     // A disabled second factor needs an admin to come back (NIST SP 800-63B-4 3.2.2).
                     failures::clear_in(c, &id, &[Factor::Password])?;
@@ -1841,6 +1863,9 @@ pub(super) async fn verify_recovered(
                         identities::email_verified_at.eq(&now),
                         identities::updated_at.eq(&now),
                     ))
+                    .execute(c)?;
+                diesel::update(target.filter(identities::first_verified_at.is_null()))
+                    .set(identities::first_verified_at.eq(&now))
                     .execute(c)?;
                 let row = target.select(IdentityRow::as_select()).first(c)?;
                 return Ok(Some((row, None)));
