@@ -131,10 +131,12 @@ settings-2fa-recovery-save-strong = Сохраните их сейчас.
 settings-2fa-recovery-save-suffix = Храните их в надёжном месте. Хорошо подойдёт менеджер паролей.
 settings-2fa-recovery-save-suffix-once = Они больше не будут показаны. Храните их в надёжном месте. Хорошо подойдёт менеджер паролей.
 settings-2fa-recovery-not-offered = Коды восстановления сейчас не предлагаются вашим сервером.
+settings-2fa-recovery-after-2fa = Сначала настройте приложение-аутентификатор или ключ безопасности, затем вы сможете создать коды восстановления.
 settings-2fa-webauthn-heading = Ключи безопасности и passkey
 settings-2fa-webauthn-desc = Используйте аппаратный ключ (YubiKey, Titan) или платформенный passkey (Touch ID, Windows Hello) в качестве второго фактора.
 settings-2fa-webauthn-remove-fallback = Удалить ключ безопасности
 settings-2fa-webauthn-not-enabled = Поддержка passkey не включена вашим администратором.
+settings-2fa-webauthn-after-2fa = Сначала настройте приложение-аутентификатор или ключ безопасности, чтобы управлять passkey.
 settings-2fa-back = Назад к настройкам
 
 # Подстраница сеансов

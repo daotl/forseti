@@ -131,10 +131,12 @@ settings-2fa-recovery-save-strong = บันทึกรหัสเหล่�
 settings-2fa-recovery-save-suffix = เก็บไว้ในที่ปลอดภัย โปรแกรมจัดการรหัสผ่านใช้ได้ดี
 settings-2fa-recovery-save-suffix-once = รหัสจะไม่ถูกแสดงอีก เก็บไว้ในที่ปลอดภัย โปรแกรมจัดการรหัสผ่านใช้ได้ดี
 settings-2fa-recovery-not-offered = เซิร์ฟเวอร์ของคุณไม่ได้เสนอรหัสกู้คืนในขณะนี้
+settings-2fa-recovery-after-2fa = ตั้งค่าแอปยืนยันตัวตนหรือคีย์ความปลอดภัยก่อน แล้วคุณจึงจะสร้างรหัสกู้คืนได้
 settings-2fa-webauthn-heading = กุญแจความปลอดภัยและ passkey
 settings-2fa-webauthn-desc = ใช้กุญแจฮาร์ดแวร์ (YubiKey, Titan) หรือ passkey ระดับแพลตฟอร์ม (Touch ID, Windows Hello) เป็นปัจจัยที่สองของคุณ
 settings-2fa-webauthn-remove-fallback = ลบกุญแจความปลอดภัย
 settings-2fa-webauthn-not-enabled = ผู้ดูแลระบบของคุณไม่ได้เปิดใช้งานการรองรับ passkey
+settings-2fa-webauthn-after-2fa = ตั้งค่าแอปยืนยันตัวตนหรือคีย์ความปลอดภัยก่อนเพื่อจัดการ passkey
 settings-2fa-back = กลับไปยังการตั้งค่า
 
 # หน้าย่อยเซสชัน

@@ -131,10 +131,12 @@ settings-2fa-recovery-save-strong = 请立即保存。
 settings-2fa-recovery-save-suffix = 请存放在安全的地方，密码管理器是个不错的选择。
 settings-2fa-recovery-save-suffix-once = 它们不会再次显示。请存放在安全的地方，密码管理器是个不错的选择。
 settings-2fa-recovery-not-offered = 你的服务器当前未提供恢复代码。
+settings-2fa-recovery-after-2fa = 请先完成身份验证器应用或安全密钥设置，之后即可生成恢复代码。
 settings-2fa-webauthn-heading = 安全密钥与通行密钥
 settings-2fa-webauthn-desc = 使用硬件密钥（YubiKey、Titan）或平台通行密钥（Touch ID、Windows Hello）作为你的第二重验证。
 settings-2fa-webauthn-remove-fallback = 移除安全密钥
 settings-2fa-webauthn-not-enabled = 你的管理员未启用通行密钥支持。
+settings-2fa-webauthn-after-2fa = 请先完成身份验证器应用或安全密钥设置，之后即可管理通行密钥。
 settings-2fa-back = 返回设置
 
 # Sessions sub-page

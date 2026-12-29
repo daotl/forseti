@@ -131,10 +131,12 @@ settings-2fa-recovery-save-strong = Guárdelos ahora.
 settings-2fa-recovery-save-suffix = Guárdelos en un lugar seguro. Un gestor de contraseñas funciona bien.
 settings-2fa-recovery-save-suffix-once = No se volverán a mostrar. Guárdelos en un lugar seguro. Un gestor de contraseñas funciona bien.
 settings-2fa-recovery-not-offered = Los códigos de recuperación no están disponibles actualmente en su servidor.
+settings-2fa-recovery-after-2fa = Configure primero una aplicación de autenticación o una llave de seguridad para poder generar códigos de recuperación.
 settings-2fa-webauthn-heading = Llaves de seguridad y passkeys
 settings-2fa-webauthn-desc = Use una llave de hardware (YubiKey, Titan) o un passkey de plataforma (Touch ID, Windows Hello) como segundo factor.
 settings-2fa-webauthn-remove-fallback = Eliminar llave de seguridad
 settings-2fa-webauthn-not-enabled = Su administrador no ha activado la compatibilidad con passkey.
+settings-2fa-webauthn-after-2fa = Configure primero una aplicación de autenticación o una llave de seguridad para administrar las passkeys.
 settings-2fa-back = Volver a la configuración
 
 # Subpágina de sesiones

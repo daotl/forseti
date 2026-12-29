@@ -1804,7 +1804,69 @@ mod tests {
         )
         .into_owned();
         assert!(twofa_body.contains("totp_code"), "{twofa_body}");
+        assert!(
+            twofa_body.contains("webauthn_register_trigger"),
+            "{twofa_body}"
+        );
         assert!(!twofa_body.contains("passkey_register"), "{twofa_body}");
+        assert!(
+            twofa_body
+                .contains("Set up an authenticator app or security key first to manage passkeys."),
+            "{twofa_body}"
+        );
+        assert!(
+            twofa_body.contains(
+                "Set up an authenticator app or security key first, then you can generate recovery codes."
+            ),
+            "{twofa_body}"
+        );
+        assert!(
+            !twofa_body.contains("Recovery codes are not currently offered by your server."),
+            "{twofa_body}"
+        );
+
+        // Passkey AAL1 (outside the AAL1 enrolment escape hatch) without TOTP/security key
+        // also shows the deferred recovery-codes notice on `identity-native`.
+        let (_pk_sid, pk_cookie, _pk_csrf) = app.signed_in_by(&uid, "passkey", None).await;
+        let pk_init = app
+            .get(
+                "/self-service/settings/browser?return_to=%2Fsettings%2F2fa",
+                &pk_cookie,
+            )
+            .await;
+        assert_eq!(pk_init.status(), StatusCode::SEE_OTHER);
+        let pk_flow_id = location(&pk_init)
+            .split("flow=")
+            .nth(1)
+            .expect("settings flow id in Location")
+            .to_string();
+        let pk_twofa = ui_router
+            .clone()
+            .oneshot(
+                Request::get(format!("/settings/2fa?flow={pk_flow_id}"))
+                    .header(header::COOKIE, &pk_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pk_twofa.status(), StatusCode::OK);
+        let pk_twofa_body = String::from_utf8_lossy(
+            &axum::body::to_bytes(pk_twofa.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            pk_twofa_body.contains(
+                "Set up an authenticator app or security key first, then you can generate recovery codes."
+            ),
+            "{pk_twofa_body}"
+        );
+        assert!(
+            !pk_twofa_body.contains("Recovery codes are not currently offered by your server."),
+            "{pk_twofa_body}"
+        );
 
         // `/settings/password` rejects password-only AAL1.
         let pw_resp = ui_router
