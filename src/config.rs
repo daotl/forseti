@@ -1893,6 +1893,9 @@ pub struct AuthConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrgsConfig {
+    /// Enable only after old account-deletion writers have been drained.
+    #[serde(default)]
+    pub direct_member_add_enabled: bool,
     #[serde(default = "default_active_org_cookie_ttl_seconds")]
     pub active_org_cookie_ttl_seconds: u64,
     #[serde(default = "default_invite_ttl_days")]
@@ -1966,6 +1969,7 @@ fn default_invites_per_org_per_hour() -> usize {
 impl Default for OrgsConfig {
     fn default() -> Self {
         Self {
+            direct_member_add_enabled: false,
             active_org_cookie_ttl_seconds: default_active_org_cookie_ttl_seconds(),
             invites_per_recipient_per_hour: default_invites_per_recipient_per_hour(),
             invites_per_org_per_hour: default_invites_per_org_per_hour(),

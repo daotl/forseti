@@ -61,6 +61,10 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(logo_router())
         .route("/settings/organization/members", get(members::members))
         .route(
+            "/settings/organization/members/add",
+            get(members::members_add_return).post(members::members_add),
+        )
+        .route(
             "/settings/organization/members/visibility",
             post(members::members_visibility),
         )
@@ -143,6 +147,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/settings/organizations/{slug}/members",
             get(members::members),
+        )
+        .route(
+            "/settings/organizations/{slug}/members/add",
+            get(members::members_add_return).post(members::members_add),
         )
         .route(
             "/settings/organizations/{slug}/members/visibility",
@@ -415,6 +423,7 @@ mod aal2_tests {
     async fn org_settings_and_invites_enforce_real_aal2_for_passkey_when_2fa_enrolled() {
         let mut cfg = AppConfig::test_fixture();
         cfg.auth.session_assurance_policy = SessionAssurancePolicy::PasswordRequiresSecondFactor;
+        cfg.orgs.direct_member_add_enabled = true;
         let db = crate::db::test_pool().await;
         orgs::db::add_member_race_safe(&db, "owner-1", orgs::DEFAULT_ORG_ID, Role::Owner)
             .await
@@ -476,6 +485,36 @@ mod aal2_tests {
         assert_eq!(
             resp.headers()[header::LOCATION],
             "/login?aal=aal2&return_to=%2Fsettings%2Forganization%2Fmembers%2Finvite"
+        );
+
+        let mut add_req = Request::post("/settings/organization/members/add")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, "forseti_csrf=tok")
+            .body(Body::from(
+                "_csrf=tok&identifier=new@example.com&role=member",
+            ))
+            .unwrap();
+        add_req
+            .extensions_mut()
+            .insert(CachedWhoami(Arc::new(mk_sess(Aal::Aal1, "passkey", true))));
+        let resp = app.clone().oneshot(add_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()[header::LOCATION],
+            "/login?aal=aal2&return_to=%2Fsettings%2Forganization%2Fmembers%2Fadd"
+        );
+
+        let mut return_req = Request::get("/settings/organization/members/add")
+            .body(Body::empty())
+            .unwrap();
+        return_req
+            .extensions_mut()
+            .insert(CachedWhoami(Arc::new(mk_sess(Aal::Aal2, "passkey", true))));
+        let resp = app.clone().oneshot(return_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()[header::LOCATION],
+            "/settings/organization/members"
         );
 
         // Passkey AAL1 on an owner WITHOUT 2FA enrolled passes /settings/organization directly.

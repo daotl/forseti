@@ -265,6 +265,8 @@ struct KratosClients {
     kratos_public: Endpoint,
     /// Server-only Kratos admin API.
     kratos_admin: Endpoint,
+    /// Exact identity reads and deletes must not accept results from redirects.
+    kratos_admin_identity: Endpoint,
 }
 
 #[cfg(feature = "identity-ory")]
@@ -286,6 +288,15 @@ impl KratosClients {
             kratos_admin: Endpoint {
                 base: admin.trim_end_matches('/').to_string(),
                 http,
+            },
+            kratos_admin_identity: Endpoint {
+                base: admin.trim_end_matches('/').to_string(),
+                http: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("reqwest client builds"),
             },
         }
     }

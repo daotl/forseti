@@ -284,6 +284,12 @@ fn spawn_background(
         shutdown.clone(),
     ));
 
+    background.push(crate::identity::reconcile_memberships::spawn(
+        state.db.clone(),
+        state.identity.clone(),
+        shutdown.clone(),
+    ));
+
     // Hourly POSIX reconcile for identities deleted out-of-band via the Kratos admin API; never purges on a Kratos lookup error.
     background.push(crate::posix::spawn_reconcile(
         state.db.clone(),

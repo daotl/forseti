@@ -674,6 +674,8 @@ support_email = "support@example.com"
 # invite_ttl_days = 7
 # invites_per_recipient_per_hour = 5
 # invites_per_org_per_hour = 100
+# Enable only after every account-deletion writer has been upgraded.
+# direct_member_add_enabled = false
 # reserved_names = ["admin", "forseti", "portal", "system", "root"]
 # logo_ip_rate_per_minute = 60
 # logo_ip_rate_per_hour = 600

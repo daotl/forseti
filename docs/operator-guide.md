@@ -1835,6 +1835,7 @@ The active org's theme white-labels the whole authenticated app, not just the lo
 | `active_org_cookie_ttl_seconds`   | u64      | `2592000` (30d) | Validity of the signed `forseti_active_org` switcher cookie.                            |
 | `invite_ttl_days`                 | i64      | `7`       | How long a minted org invite stays claimable.                                                  |
 | `invites_per_recipient_per_hour`  | usize    | `5`       | Invites to one address per hour, across all orgs. `0` disables the limit. |
+| `direct_member_add_enabled`      | bool     | `false`   | Allow organization Owners to add existing accounts without email. Enable only once all old web instances and maintenance commands that delete accounts have been upgraded. Disable and drain direct-add requests before rollback, then remove this key before starting binaries that do not recognize it. |
 | `invites_per_org_per_hour`        | usize    | `100`     | Invites one org can send per hour. The same number caps what one person sends per hour across all their orgs, invites and domain-verification mails together. `0` disables both. |
 | `reserved_names`                  | string[] | (code-baked set) | Org-name denylist (create + rename), case-insensitive/confusable-folded substring match. When absent, falls back to the built-in operator-brand denylist (`src/orgs/reserved_names.rs`). |
 | `logo_ip_rate_per_minute`         | u32      | `60`      | Per-IP rate limit on `GET /branding/{slug}/logo`, requests per minute. `0` disables the bucket. |
@@ -1848,6 +1849,10 @@ The active org's theme white-labels the whole authenticated app, not just the lo
 | `domain_verify_email_enabled`     | bool     | `true`    | Offer the email (`admin@`/`postmaster@`) domain-ownership method. |
 | `domain_verify_http_timeout_seconds` | u64  | `10`      | Total timeout for the HTTP well-known-file fetch. |
 | `domain_max_per_org`              | u32      | `100`     | Ceiling on registered domains (pending + verified) per org; bounds row growth and challenge-email fan-out. |
+
+### Rolling back direct member add
+
+Turn off `[orgs].direct_member_add_enabled` and drain in-flight direct-add requests. Stop account-deletion writers (including maintenance commands and SAML JIT processes), but keep a compatible reconciler and the new schema available. Wait for confirmed deletions to finish membership cleanup; check that `org_identity_deletions` is empty before shutting down the last compatible process or reverting the migrations. If a reservation remains, investigate whether the account deletion should be retried. Do not drop the table or remove uncertain reservations to force a rollback. Reserved notifications use a distinct outbox state that old reconcilers ignore. Do not rotate webhook signing keys during a mixed-version rollout or downgrade.
 
 ### External access mode (public self-serve)
 

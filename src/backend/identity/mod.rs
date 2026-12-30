@@ -490,6 +490,20 @@ pub(crate) fn metadata_has_key(metadata: Option<&Value>, key: &str) -> bool {
         .is_some_and(|v| !v.is_null())
 }
 
+/// The identity backend explicitly rejected an administrative deletion.
+/// Transport failures and server errors may have completed the deletion and
+/// must not use this marker.
+#[derive(Debug)]
+pub(crate) struct AdminDeleteRejected(pub String);
+
+impl std::fmt::Display for AdminDeleteRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AdminDeleteRejected {}
+
 impl Identity {
     /// The identity's verifiable addresses, for [`address_is_verified`].
     pub(crate) fn addresses(&self) -> Option<&[VerifiableAddress]> {

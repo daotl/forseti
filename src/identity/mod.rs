@@ -7,6 +7,7 @@
 pub mod claim_email;
 pub mod delete;
 pub mod pseudonymise;
+pub(crate) mod reconcile_memberships;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
@@ -1398,6 +1399,30 @@ mod tests {
 
     #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
     #[tokio::test]
+    async fn a_late_delete_confirmation_settles_its_pending_notification() {
+        let db = crate::db::test_pool().await;
+        let ory = OryStub::start(202, (200, "")).await;
+        assert!(matches!(ory.delete(&db).await, Err(DeleteError::Kratos(_))));
+        assert_eq!(outbox(&db).await, [notified_in("RESERVED")]);
+
+        // The backend later confirms absence. Both the synchronous and the
+        // recovery paths use the same atomic membership cleanup.
+        ory.script.lock().unwrap().lookup = (404, NOT_FOUND);
+        assert!(
+            ory.identity
+                .admin_get_identity_optional(ORY_ID)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        crate::orgs::db::remove_member_everywhere(&db, ORY_ID)
+            .await
+            .unwrap();
+        assert_eq!(outbox(&db).await, [notified_in("CONFIRMED")]);
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    #[tokio::test]
     async fn a_failed_delete_of_a_gone_identity_carries_on() {
         let db = crate::db::test_pool().await;
         let ory = OryStub::start(500, (404, NOT_FOUND)).await;
@@ -1419,9 +1444,9 @@ mod tests {
 
     #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
     #[tokio::test]
-    async fn a_failed_delete_aborts_and_the_retry_notifies_the_same_apps() {
+    async fn a_rejected_delete_aborts_and_the_retry_notifies_the_same_apps() {
         let db = crate::db::test_pool().await;
-        let ory = OryStub::start(500, (200, "")).await;
+        let ory = OryStub::start(403, (200, "")).await;
 
         let result = ory.delete(&db).await;
         assert!(matches!(result, Err(DeleteError::Kratos(_))));
@@ -1452,13 +1477,13 @@ mod tests {
         assert_unanswered(&ory, &db, "404 Not Found").await;
     }
 
-    /// The delete fails with the webhooks PENDING, the grants kept and a failed audit row naming
+    /// The delete fails with the webhooks RESERVED, the grants kept and a failed audit row naming
     /// the lookup's `status`.
     #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
     async fn assert_unanswered(ory: &OryStub, db: &DbPool, status: &str) {
         let result = ory.delete(db).await;
         assert!(matches!(result, Err(DeleteError::Kratos(_))));
-        assert_eq!(outbox(db).await, [notified_in("PENDING")]);
+        assert_eq!(outbox(db).await, [notified_in("RESERVED")]);
         assert!(
             !ory.deletes().iter().any(|d| d.contains("sessions/consent")),
             "{:?}",

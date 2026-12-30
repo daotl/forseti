@@ -1058,10 +1058,7 @@ async fn resolve_identity<'a>(
                 Ok(())
             });
             if let Err(e) = joined {
-                // Nobody has seen this identity, so the plain delete does: no webhooks, no audit row.
-                if let Err(e) = state.identity.admin_delete_identity(&identity.id).await {
-                    tracing::error!(error = ?e, identity_id = %identity.id, "saml callback: new identity not deleted after a failed join");
-                }
+                rollback_new_identity(state, &identity.id).await;
                 return Err(e);
             }
             let _ = audit::log(
@@ -1082,6 +1079,42 @@ async fn resolve_identity<'a>(
             block_reason: BlockedReason::Conflict,
             identity_id: None,
         }),
+    }
+}
+
+/// Undo a failed JIT join without issuing webhooks for the unused account.
+/// The durable reservation fences direct grants and is retried by the
+/// membership reconciler when deletion is confirmed but cleanup fails.
+async fn rollback_new_identity(state: &AppState, id: &str) {
+    use crate::identity::delete::{
+        BackendDeletionFailure, delete_from_backend, release_deletion_reservation,
+    };
+
+    let operation = uuid::Uuid::new_v4();
+    match orgs::db::reserve_identity_deletion(&state.db, id, operation, true, false).await {
+        Ok(blocking) if blocking.is_empty() => {}
+        Ok(_) => {
+            tracing::warn!(identity_id = %id, "saml callback: rollback would leave an organization without an owner");
+            return;
+        }
+        Err(error) => {
+            tracing::error!(%error, identity_id = %id, "saml callback: could not reserve identity rollback");
+            return;
+        }
+    }
+    match delete_from_backend(&state.identity, id).await {
+        Ok(()) => {
+            if let Err(error) = orgs::db::remove_member_everywhere(&state.db, id).await {
+                tracing::error!(%error, identity_id = %id, "saml callback: membership cleanup will be retried");
+            }
+        }
+        Err(BackendDeletionFailure::Rejected(error)) => {
+            release_deletion_reservation(&state.db, operation).await;
+            tracing::error!(%error, identity_id = %id, "saml callback: backend rejected identity rollback");
+        }
+        Err(BackendDeletionFailure::Uncertain(error)) => {
+            tracing::error!(%error, identity_id = %id, "saml callback: uncertain identity rollback; reservation retained");
+        }
     }
 }
 

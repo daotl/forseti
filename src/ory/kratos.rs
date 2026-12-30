@@ -284,7 +284,7 @@ fn identity_request(
         .map(|c| ("include_credential", *c))
         .collect();
     clients
-        .kratos_admin
+        .kratos_admin_identity
         .request(Method::GET, &identity_path(id))
         .query(&query)
 }
@@ -298,8 +298,16 @@ async fn find_identity(
 ) -> Result<Option<wire::Identity>, CallError> {
     let req = identity_request(clients, id, include_credential);
     let resp = req.send().await.map_err(CallError::Transport)?;
+    if resp.status() == StatusCode::OK {
+        return json_body(resp).await.map(Some);
+    }
     if resp.status() != StatusCode::NOT_FOUND {
-        return json_body(check_status(resp).await?).await.map(Some);
+        let status = resp.status();
+        let body = resp.text().await.map_err(CallError::Transport)?;
+        return Err(CallError::Status(
+            status,
+            truncate_chars(&body, STATUS_BODY_MAX_CHARS),
+        ));
     }
     let body = resp.text().await.map_err(CallError::Transport)?;
     let from_kratos = serde_json::from_str::<serde_json::Value>(&body)
@@ -1229,12 +1237,24 @@ pub async fn admin_remove_metadata_admin_key(
 /// addresses on the Kratos side.
 pub async fn admin_delete_identity(clients: &KratosClients, id: &str) -> Result<()> {
     let req = clients
-        .kratos_admin
+        .kratos_admin_identity
         .request(Method::DELETE, &identity_path(id));
-    send(req)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("kratos admin delete_identity failed: {e}"))
+    let response = send(req).await.map_err(|e| -> anyhow::Error {
+        let rejected = matches!(&e, CallError::Status(status, _) if matches!(*status,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::METHOD_NOT_ALLOWED));
+        let message = format!("kratos admin delete_identity failed: {e}");
+        if rejected {
+            crate::backend::identity::AdminDeleteRejected(message).into()
+        } else {
+            anyhow::anyhow!(message)
+        }
+    })?;
+    anyhow::ensure!(
+        response.status() == StatusCode::NO_CONTENT,
+        "kratos admin delete_identity did not confirm deletion: {}",
+        response.status()
+    );
+    Ok(())
 }
 
 /// Revoke all of the identity's sessions, delete its `totp`, `lookup_secret` and `webauthn`
